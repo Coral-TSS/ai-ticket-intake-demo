@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}AI Ticket Intake{% endblock %}</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-row">
+      <a class="brand" href="/">
+        <span class="brand-mark">Acme IT</span>
+        <span class="brand-name">AI Ticket Intake</span>
+      </a>
+      <nav class="nav">
+        <a href="/" class="{% if active == 'submit' %}is-active{% endif %}">New request</a>
+        <a href="/queue" class="{% if active == 'queue' %}is-active{% endif %}">Pending review</a>
+        <a href="/psa" class="{% if active == 'psa' %}is-active{% endif %}">Mock PSA</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>AI provider: {{ provider_label }}</p>
+    </div>
+  </footer>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
