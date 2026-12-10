@@ -65,6 +65,20 @@ def _text(subject: str, body: str) -> str:
     return f"{subject or ''}\n{body or ''}"
 
 
+def _current_event():
+    from intake.pipeline import current_intake_event
+
+    return current_intake_event.get()
+
+
+def _scenario_b_domain_evidence() -> str:
+    event = _current_event()
+    domain = "contoso.com"
+    if event is not None and event.from_email and "@" in event.from_email:
+        domain = event.from_email.split("@", 1)[1].lower()
+    return f"domain={domain}"
+
+
 def scenario_of(subject: str, body: str) -> str | None:
     blob = _text(subject, body).lower()
     if "outlook" in blob and "outbox" in blob:
@@ -199,9 +213,15 @@ class StubProvider:
                 0.91,
                 _quote(source, "Outlook cannot send or receive emails"),
             ),
+            # Login identity, not a fact copied out of the message body.
+            # The directory match fills the company name. Spec table: 0.98 / 0.95.
+            "company": FieldSuggestion(None, 0.98, ["portal login / company selection"]),
+            "contact": FieldSuggestion(
+                (_current_event().portal_user.name if _current_event() and _current_event().portal_user else "Jane Chen"),
+                0.95,
+                ["portal user"],
+            ),
         }
-        # Company, contact, device, and impact are not invented from this body.
-        # Company and contact are filled later from the portal login.
         return table.get(field_name, FieldSuggestion(None, 0.0, []))
 
     def _scenario_b(self, field_name: str, source: str, body: str) -> FieldSuggestion:
@@ -224,6 +244,9 @@ class StubProvider:
                 _quote(source, "printer issue"),
             ),
             "contact": FieldSuggestion("Alex", 0.50, _quote(source, "Alex")),
+            # Domain match confidence from the spec table. The company name is
+            # filled by validate_customer and this 0.86 is not raised to 0.90.
+            "company": FieldSuggestion(None, 0.86, [_scenario_b_domain_evidence()]),
         }
         return table.get(field_name, FieldSuggestion(None, 0.0, []))
 

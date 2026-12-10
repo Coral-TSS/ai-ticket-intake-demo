@@ -154,7 +154,7 @@
           </ul>
         {% endif %}
 
-        {% if not readonly and not confirm_create %}
+        {% if not readonly and not confirm_create and not draft.duplicate %}
           <div class="actions">
             <button type="submit" name="action" value="submit">Confirm submit</button>
             <button type="submit" class="ghost" name="action" value="reject">Reject</button>

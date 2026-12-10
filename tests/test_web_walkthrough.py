@@ -68,6 +68,10 @@ def test_scenario_a_ack_then_ticket_created(client):
     assert "Automatic checks" in analysis.text
     assert "Why this did not auto-submit" not in analysis.text
     assert "co_contoso" not in analysis.text
+    assert "0.98" in analysis.text
+    assert "0.95" in analysis.text
+    assert "0.92" in analysis.text
+    assert "Confirm submit" not in analysis.text
 
 
 def test_scenario_b_missing_info_then_corrected_category(client):
@@ -87,7 +91,11 @@ def test_scenario_b_missing_info_then_corrected_category(client):
     assert "Low confidence" in queue.text
     detail = client.get(f"/drafts/{draft_id}")
     assert "0.48" in detail.text
+    assert "0.86" in detail.text
+    assert "0.50" in detail.text
+    assert "0.62" in detail.text
     assert "Software / Application" in detail.text
+    assert "Low confidence category" in queue.text
     assert "Which printer / location" in detail.text
     assert "Device" in detail.text
     submitted = client.post(
@@ -126,12 +134,32 @@ def test_scenario_c_duplicate_attach(client):
     assert "Confirm attach" in detail.text
     assert "Create new anyway" in detail.text
     assert "Ignore" in detail.text
+    assert "Confirm submit" not in detail.text
     attached = client.post(f"/drafts/{draft_id}/action", data={"action": "attach"})
     assert "Update attached to TKT-1042" in attached.text
     assert "No new ticket was created" in attached.text
     assert "Ticket created" not in attached.text
     assert "Finance" in attached.text
     assert len(client.app.state.store.psa.notes["TKT-1042"]) == 1
+
+
+def test_confirm_submit_cannot_bypass_an_open_duplicate(client):
+    page = client.post(
+        "/email",
+        data={
+            "sender": "jane.chen@contoso.com",
+            "subject": SCENARIO_C_SUBJECT,
+            "body": SCENARIO_C_BODY,
+        },
+    )
+    draft_id = _draft_id(page.text)
+    forced = client.post(f"/drafts/{draft_id}/action", data={"action": "submit"})
+    assert "Ticket created" not in forced.text
+    assert "still matches an open ticket" in forced.text
+    assert "PSA-2001" not in client.app.state.store.psa.tickets
+    draft = client.app.state.store.drafts[draft_id]
+    assert draft.duplicate is not None
+    assert draft.status == "pending_review"
 
 
 def test_create_new_requires_second_confirmation(client):

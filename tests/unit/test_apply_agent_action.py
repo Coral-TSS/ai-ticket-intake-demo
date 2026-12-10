@@ -100,6 +100,32 @@ def test_reject_sets_status(draft_from_fields):
     assert out.status == "rejected" or draft.status == "rejected"
 
 
+def test_submit_blocked_while_duplicate_unresolved(draft_from_fields):
+    """Confirm submit must not open a new ticket while a duplicate is still set."""
+    draft = draft_from_fields(
+        duplicate=DuplicateSuggestion(
+            action="attach",
+            target_ticket_id="TKT-1042",
+            similarity=0.91,
+            dup_type="same_source_followup",
+            has_new_info=True,
+        ),
+        flags=["duplicate_candidate"],
+    )
+    called = []
+    with pytest.raises(AgentActionError, match="unresolved duplicate"):
+        apply_agent_action(
+            draft,
+            "submit",
+            {},
+            submit_to_mock_psa_fn=lambda d: called.append(d) or {"ok": True, "ticket": {"id": "PSA-2"}},
+        )
+    assert called == []
+    assert draft.duplicate is not None
+    assert draft.duplicate.target_ticket_id == "TKT-1042"
+    assert "duplicate_candidate" in draft.flags
+
+
 def test_force_create_new_clears_duplicate(draft_from_fields):
     """Create new anyway: clear the duplicate override, then submit.
 

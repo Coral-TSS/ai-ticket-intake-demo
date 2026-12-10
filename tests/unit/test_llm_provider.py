@@ -31,6 +31,26 @@ def test_unknown_provider_falls_back_to_stub(monkeypatch):
     assert "Unknown" in (provider.fallback_reason or "")
 
 
+def test_failed_relevance_stays_below_the_related_threshold():
+    provider = OpenAIProvider(
+        api_key="sk-test",
+        model="gpt-4o-mini",
+        base_url="https://example.invalid/v1",
+    )
+    assert provider.relevance("Team lunch Friday, no IT issue") < 0.55
+
+
+def test_unparsed_relevance_score_stays_below_the_related_threshold(monkeypatch):
+    monkeypatch.delenv("INTAKE_DISABLE_NETWORK", raising=False)
+    provider = OpenAIProvider(
+        api_key="sk-test",
+        model="gpt-4o-mini",
+        base_url="https://example.invalid/v1",
+    )
+    monkeypatch.setattr(provider, "_chat", lambda *args, **kwargs: {"score": "not-a-number"})
+    assert provider.relevance("Outlook cannot send mail") < 0.55
+
+
 def test_network_disabled_does_not_invent_a_device():
     provider = OpenAIProvider(
         api_key="sk-test",

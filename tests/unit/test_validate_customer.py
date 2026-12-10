@@ -81,6 +81,44 @@ def test_first_non_null_candidate_wins(portal_event, customer_db):
     assert result["company_id"] == "co_contoso"
 
 
+def test_directory_contact_fill_does_not_change_confidence(customer_db):
+    """Spec section 4.4 sets the contact name only, not its confidence."""
+    event = IntakeEvent(
+        event_id="e",
+        msp_id="acme",
+        source="email",
+        received_at=datetime.now(timezone.utc),
+        raw_subject="s",
+        raw_body="b",
+        ack_sent=True,
+        from_email="jane.chen@contoso.com",
+    )
+    draft = _empty_draft()
+    validate_customer(event, draft, customer_db)
+    assert draft.fields["contact"].value == "Jane Chen"
+    assert draft.fields["contact"].confidence == 0.0
+
+
+def test_extracted_company_confidence_is_kept(customer_db):
+    """Scenario B's domain match is 0.86. The directory fill must not raise it."""
+    event = IntakeEvent(
+        event_id="e",
+        msp_id="acme",
+        source="email",
+        received_at=datetime.now(timezone.utc),
+        raw_subject="printer",
+        raw_body="body",
+        ack_sent=True,
+        from_email="alex@contoso.com",
+    )
+    draft = _empty_draft()
+    draft.fields["company"].confidence = 0.86
+    draft.fields["company"].evidence = ["domain=contoso.com"]
+    validate_customer(event, draft, customer_db)
+    assert draft.fields["company"].value == "Contoso Retail"
+    assert draft.fields["company"].confidence == 0.86
+
+
 def test_no_match_returns_invalid_and_logs(customer_db):
     logs = []
     event = IntakeEvent(

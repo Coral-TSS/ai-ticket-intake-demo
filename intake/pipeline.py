@@ -7,6 +7,7 @@ INTAKE_DISABLE_NETWORK so it never calls a live model.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
 from datetime import datetime, timezone
@@ -32,6 +33,12 @@ from intake.models import (
 )
 
 logger = logging.getLogger("intake")
+
+# Lets the fixture provider read the portal login or From address while
+# extract_field is called with only subject, body, and field name.
+current_intake_event: contextvars.ContextVar[IntakeEvent | None] = contextvars.ContextVar(
+    "current_intake_event", default=None
+)
 
 _TAG = re.compile(r"<[^>]+>")
 _WS = re.compile(r"\s+")
@@ -179,17 +186,21 @@ def structure_ticket(
     """One suggestion per target field. Source comes from the channel."""
     extractor = extract_field or _provider().extract_field
     fields: dict[str, FieldSuggestion] = {}
-    for field_name in TARGET_FIELDS:
-        if field_name == "source":
-            fields[field_name] = FieldSuggestion(
-                value=event.source,
-                confidence=1.0,
-                evidence=[f"channel={event.source}"],
-            )
-        else:
-            fields[field_name] = _coerce_field(
-                extractor(event.raw_subject, event.raw_body, field_name)
-            )
+    token = current_intake_event.set(event)
+    try:
+        for field_name in TARGET_FIELDS:
+            if field_name == "source":
+                fields[field_name] = FieldSuggestion(
+                    value=event.source,
+                    confidence=1.0,
+                    evidence=[f"channel={event.source}"],
+                )
+            else:
+                fields[field_name] = _coerce_field(
+                    extractor(event.raw_subject, event.raw_body, field_name)
+                )
+    finally:
+        current_intake_event.reset(token)
 
     score_of = min_nonzero_confidence or min_nonzero
     draft = DraftTicket(
@@ -309,14 +320,18 @@ def validate_customer(
 
     company = draft.fields["company"]
     company.value = matched.company_name
-    company.confidence = max(company.confidence or 0, 0.9)
+    # Spec section 4.4 floors an empty company confidence at 0.9.
+    # A confidence the extractor already set (scenario tables: portal 0.98,
+    # email domain 0.86) is kept so the directory match does not overwrite it.
+    if not company.confidence:
+        company.confidence = max(company.confidence or 0, 0.9)
     if not company.evidence:
         company.evidence.append(matched.reason)
 
     contact = draft.fields["contact"]
+    # Spec section 4.4 fills the contact name only. It does not change confidence.
     if matched.contact_name and contact.value is None:
         contact.value = matched.contact_name
-        contact.confidence = max(contact.confidence or 0, 0.9)
         if not contact.evidence:
             contact.evidence.append(matched.reason)
 
@@ -595,6 +610,10 @@ def apply_agent_action(
         action = "submit"
 
     if action == "submit":
+        # An unresolved duplicate cannot become a new ticket. Create new anyway
+        # clears the duplicate above, and only after the page's second confirmation.
+        if draft.duplicate is not None:
+            raise AgentActionError("unresolved duplicate")
         for name in P0_REQUIRED:
             value = draft.fields[name].value
             if value is None or (isinstance(value, str) and value.strip() == ""):

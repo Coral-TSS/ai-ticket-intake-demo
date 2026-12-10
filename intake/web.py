@@ -132,7 +132,9 @@ def badges_for(draft) -> list[tuple[str, str]]:
         or priority < 0.60
         or draft.overall_confidence < 0.85
     )
-    if low:
+    if category < 0.60:
+        items.append(("low", "Low confidence category"))
+    elif low:
         items.append(("low", "Low confidence"))
     if draft.psa_error or "psa_failed" in draft.flags:
         items.append(("error", "PSA error"))
@@ -469,7 +471,12 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
         except AgentActionError as exc:
             store_obj.psa.next_path = "Automatic"
             text = str(exc)
-            if text.startswith("missing "):
+            if text == "unresolved duplicate":
+                message = (
+                    "This draft still matches an open ticket. "
+                    "Attach it, ignore it, or use Create new anyway."
+                )
+            elif text.startswith("missing "):
                 field_name = text.split(" ", 1)[1]
                 message = f"{FIELD_LABELS.get(field_name, field_name)} is required before you can submit."
             elif "duplicate" in text:

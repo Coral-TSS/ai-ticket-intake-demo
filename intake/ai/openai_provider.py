@@ -100,12 +100,15 @@ class OpenAIProvider:
             "Social or lunch notes score below 0.4. Do not invent keywords.",
             text or "",
         )
-        if not data:
-            return 0.55
+        if not data or data.get("score") is None:
+            # A failed or unparsed call must not meet the 0.55 related threshold.
+            self.last_error = self.last_error or "model response could not be parsed"
+            return 0.0
         try:
             score = float(data.get("score"))
         except (TypeError, ValueError):
-            return 0.55
+            self.last_error = "model response could not be parsed"
+            return 0.0
         return max(0.0, min(1.0, score))
 
     def top_keywords(self, text: str) -> list[str]:
