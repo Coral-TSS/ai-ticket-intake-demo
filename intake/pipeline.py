@@ -16,6 +16,21 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from uuid import uuid4
 
+from intake.trace import (
+    active_trace,
+    attach_trace,
+    begin_trace,
+    decision_source,
+    end_trace,
+    record_step,
+)
+from intake.tools import (
+    get_gate_rules,
+    lookup_customer,
+    search_existing_tickets,
+    search_knowledge_base,
+    set_tool_runtime,
+)
 from intake.models import (
     AMBIGUOUS_MARKERS,
     CATEGORIES,
@@ -142,6 +157,18 @@ def receive_and_preprocess(
     event.ack_sent = True
     if enqueue is not None:
         enqueue("analyze", event)
+    record_step(
+        step="Receive and preprocess",
+        outcome=f"Accepted {event.source} message and sent the acknowledgement",
+        source="rule",
+        tool=None,
+        data_read=[
+            f"channel={event.source}",
+            f"subject={event.raw_subject}",
+            f"from={event.from_email or (event.portal_user.email if event.portal_user else '')}",
+        ],
+        detail=event.event_id,
+    )
     return event
 
 
@@ -162,6 +189,14 @@ def is_ticket_related(
     keywords = top_keywords or _provider().top_keywords
     score = float(model(text))
     evidence = list(keywords(text) or [])
+    record_step(
+        step="Relevance check",
+        outcome="Related to IT support" if score >= threshold else "Not an IT support request",
+        source=decision_source(),
+        confidence=score,
+        data_read=[f"keyword: {item}" for item in evidence] or ["no keywords recorded"],
+        detail=f"threshold {threshold}",
+    )
     if score >= threshold:
         return {"related": True, "score": score, "evidence": evidence}
     _call_log(
@@ -218,6 +253,16 @@ def structure_ticket(
     if event.portal_user is not None:
         draft.portal_user_name = event.portal_user.name
         draft.portal_user_email = event.portal_user.email
+    record_step(
+        step="Structuring",
+        outcome=f"Overall confidence {draft.overall_confidence:.2f}",
+        source=decision_source(),
+        confidence=draft.overall_confidence,
+        data_read=[
+            f"{name}={field.value if field.value is not None else 'empty'} ({field.confidence:.2f})"
+            for name, field in fields.items()
+        ],
+    )
     return draft
 
 
@@ -294,6 +339,12 @@ def validate_customer(
     log_invalid_path: Optional[Callable[..., None]] = None,
 ) -> dict[str, Any]:
     """First non-empty match wins: portal company id, then domain, then contact."""
+    found = lookup_customer(
+        company_id=event.portal_user.company_id if event.portal_user else None,
+        from_email=event.from_email,
+        portal_name=event.portal_user.name if event.portal_user else None,
+        customer_db=customer_db,
+    )
     candidates: list[_Match | None] = []
     if event.portal_user is not None:
         candidates.append(
@@ -316,6 +367,18 @@ def validate_customer(
 
     if matched is None:
         _call_log(log_invalid_path, event, reason="not_msp_customer")
+        record_step(
+            step="Customer validation",
+            outcome="Not an Acme IT customer",
+            source="lookup",
+            tool="lookup_customer",
+            tool_input={
+                "company_id": event.portal_user.company_id if event.portal_user else None,
+                "from_email": event.from_email,
+            },
+            data_read=[f"customer directory: {item}" for item in found.get("checked") or []]
+            or ["customer directory: no match"],
+        )
         return {"valid": False}
 
     company = draft.fields["company"]
@@ -336,6 +399,22 @@ def validate_customer(
             contact.evidence.append(matched.reason)
 
     draft.company_id = matched.company_id
+    record_step(
+        step="Customer validation",
+        outcome=f"Matched {matched.company_name}",
+        source="lookup",
+        confidence=draft.fields["company"].confidence,
+        tool="lookup_customer",
+        tool_input={
+            "company_id": event.portal_user.company_id if event.portal_user else None,
+            "from_email": event.from_email,
+        },
+        data_read=[
+            f"customer directory: {matched.company_id} {matched.company_name}",
+            f"match reason: {matched.reason}",
+            *[f"checked {item}" for item in found.get("checked") or []],
+        ],
+    )
     return {"valid": True, "company_id": matched.company_id}
 
 
@@ -378,19 +457,28 @@ def check_duplicate(
             provider = _provider()
         return provider.detect_new_info(draft_obj, ticket)
 
-    best_ticket = None
-    best_score = 0.0
     summary = draft.fields["summary"].value
     description = draft.fields["description"].value
-    for ticket in open_tickets:
-        if ticket.company_id != draft.company_id:
-            continue
-        score = float(_sim(summary, description, ticket.summary, ticket.description))
-        if score > best_score:
-            best_ticket = ticket
-            best_score = score
+    found = search_existing_tickets(
+        summary=summary,
+        description=description,
+        company_id=draft.company_id,
+        open_tickets=open_tickets,
+        similarity=_sim,
+    )
+    best_ticket = next((ticket for ticket in open_tickets if ticket.id == found["best_ticket_id"]), None)
+    best_score = float(found["best_score"] or 0.0)
 
     if best_score < threshold or best_ticket is None:
+        record_step(
+            step="Duplicate check",
+            outcome="No duplicate",
+            source="lookup",
+            confidence=best_score,
+            tool="search_existing_tickets",
+            tool_input={"summary": summary, "company_id": draft.company_id},
+            data_read=found["compared"] or ["no open tickets compared"],
+        )
         draft.duplicate = None
         return {"is_duplicate": False}
 
@@ -406,6 +494,16 @@ def check_duplicate(
     )
     draft.duplicate = suggestion
     draft.requires_human = True
+    record_step(
+        step="Duplicate check",
+        outcome=f"Possible duplicate {best_ticket.id} ({dup_type}, {action})",
+        source="lookup",
+        confidence=best_score,
+        tool="search_existing_tickets",
+        tool_input={"summary": summary, "company_id": draft.company_id},
+        data_read=found["compared"],
+        detail=f"new information: {has_new_info}",
+    )
     return {"is_duplicate": True, "suggestion": suggestion}
 
 
@@ -475,6 +573,16 @@ def analyze_completeness(
         )
     else:
         draft.clarification_draft = None
+    record_step(
+        step="Completeness analysis",
+        outcome="Complete" if draft.complete else "Incomplete",
+        source="rule",
+        data_read=[
+            f"missing: {', '.join(draft.missing_fields) or 'none'}",
+            f"unclear: {', '.join(draft.ambiguous_fields) or 'none'}",
+        ],
+        detail="Clarification draft written" if draft.clarification_draft else "No clarification draft",
+    )
     return draft
 
 
@@ -494,10 +602,43 @@ def suggest_classification(
         provider = _provider()
     categorize = classify_category or provider.classify_category
     prioritize = classify_priority or provider.classify_priority
+    query = f"{event.raw_subject}\n{event.raw_body}"
+    passages = search_knowledge_base(query)
+    record_step(
+        step="Knowledge retrieval",
+        outcome=f"Read {len(passages)} knowledge passage(s)",
+        source="lookup",
+        tool="search_knowledge_base",
+        tool_input={"query": query[:300]},
+        data_read=[
+            f"{item['document']} ({item['path']}) · {item['heading']}: {item['excerpt']}"
+            for item in passages
+        ]
+        or ["knowledge base: no matching passage"],
+    )
     category = _coerce_field(categorize(event.raw_subject, event.raw_body, CATEGORIES))
     priority = _coerce_field(prioritize(event.raw_body, PRIORITIES))
     draft.fields["category"] = category
     draft.fields["priority"] = priority
+    draft.citations = [
+        {
+            "field": "category",
+            "document": item["document"],
+            "path": item["path"],
+            "heading": item["heading"],
+            "excerpt": item["excerpt"],
+        }
+        for item in passages
+    ] + [
+        {
+            "field": "priority",
+            "document": item["document"],
+            "path": item["path"],
+            "heading": item["heading"],
+            "excerpt": item["excerpt"],
+        }
+        for item in passages
+    ]
     unclear = (
         category.confidence < 0.60
         or priority.confidence < 0.60
@@ -507,6 +648,16 @@ def suggest_classification(
         if "unclear_issue_or_category" not in draft.flags:
             draft.flags.append("unclear_issue_or_category")
         draft.requires_human = True
+    record_step(
+        step="Category and priority suggestion",
+        outcome=f"{category.value} / {priority.value}",
+        source=decision_source(),
+        confidence=min(category.confidence, priority.confidence),
+        tool="search_knowledge_base",
+        data_read=[f"{item['document']} · {item['heading']}" for item in passages]
+        or ["no knowledge passage"],
+        detail="Needs a person" if unclear else "Suggestion recorded",
+    )
     return draft
 
 
@@ -535,6 +686,8 @@ def evaluate_gate(
 ) -> DraftTicket:
     """Walk every gate. Secondary review runs only after all gates pass."""
     failures: list[str] = []
+    rule_lines: list[str] = []
+    catalog = get_gate_rules(rules)
     for rule in rules.gates:
         ok = True
         if rule.type == "min_confidence":
@@ -547,10 +700,19 @@ def evaluate_gate(
             ok = draft.duplicate is None
         elif rule.type == "customer_matched":
             ok = draft.company_id is not None
+        rule_lines.append(f"{rule.id} ({rule.type}) {'pass' if ok else 'fail'}")
         if not ok:
             failures.append(rule.id)
 
     draft.gate_failures = failures
+    record_step(
+        step="Gate evaluation",
+        outcome="All gates passed" if not failures else "Blocked: " + ", ".join(failures),
+        source="rule",
+        tool="get_gate_rules",
+        tool_input={"msp_id": rules.msp_id, "rules": catalog},
+        data_read=rule_lines,
+    )
     if failures:
         draft.route = "pending_review"
         draft.route_reason = list(failures)
@@ -560,6 +722,12 @@ def evaluate_gate(
         return draft
 
     reliable = secondary_review(draft)
+    record_step(
+        step="Secondary review",
+        outcome="Passed" if reliable["ok"] else "Failed",
+        source="rule",
+        data_read=reliable["reasons"] or ["every required field has a value, evidence, and confidence of at least 0.70"],
+    )
     if not reliable["ok"]:
         draft.route = "pending_review"
         draft.route_reason = list(reliable["reasons"])
@@ -590,6 +758,7 @@ def apply_agent_action(
     submit. The page asks for a second confirmation before it sends this.
     "ignore" sets status to rejected.
     """
+    requested = action
     for name, new_value in (edits or {}).items():
         if name not in draft.fields:
             continue
@@ -619,7 +788,11 @@ def apply_agent_action(
             if value is None or (isinstance(value, str) and value.strip() == ""):
                 raise AgentActionError(f"missing {name}")
         submit = submit_to_mock_psa_fn or submit_to_mock_psa
-        return submit(draft)
+        result = submit(draft)
+        ok = isinstance(result, dict) and result.get("ok")
+        label = "Create new anyway" if requested == "create_new" else "Confirm submit"
+        _remember_human(draft, requested, f"{label}: {'ticket written' if ok else 'not written'}")
+        return result
 
     if action == "attach":
         if draft.duplicate is None or not draft.duplicate.target_ticket_id:
@@ -629,16 +802,19 @@ def apply_agent_action(
         result = attach_to_existing(draft.duplicate.target_ticket_id, draft)
         draft.status = "attached"
         draft.psa_ticket_id = draft.duplicate.target_ticket_id
+        _remember_human(draft, "attach", f"Attached to {draft.psa_ticket_id}")
         return result
 
     if action == "reject":
         draft.status = "rejected"
+        _remember_human(draft, "reject", "Rejected. No ticket was created.")
         return draft
 
     if action == "ignore":
         draft.status = "rejected"
         if "ignored" not in draft.flags:
             draft.flags.append("ignored")
+        _remember_human(draft, "ignore", "Ignored. No ticket was created.")
         return draft
 
     raise AgentActionError(f"unsupported action {action}")
@@ -690,6 +866,12 @@ def submit_to_mock_psa(
             draft.flags.append("psa_failed")
         if notify_staff_pending is not None:
             notify_staff_pending(draft)
+        record_step(
+            step="PSA write",
+            outcome=f"Write failed: {err}",
+            source="rule",
+            data_read=["ticket system create", "original text kept"],
+        )
         return {"ok": False, "draft": draft}
 
     draft.status = "submitted"
@@ -698,6 +880,17 @@ def submit_to_mock_psa(
         notify_customer_created(draft)
     if notify_staff_created is not None:
         notify_staff_created(draft)
+    record_step(
+        step="PSA write",
+        outcome=f"Ticket {ticket.id} created",
+        source="rule",
+        data_read=[
+            f"id={ticket.id}",
+            f"board={payload['board']}",
+            f"status={payload['status']}",
+            f"category={payload['category']}",
+        ],
+    )
     return {"ok": True, "ticket": ticket}
 
 
@@ -708,6 +901,25 @@ def _dep(deps: dict[str, Any], name: str, fallback: Any) -> Any:
     if name in deps and deps[name] is not None:
         return deps[name]
     return fallback
+
+
+def _remember_human(draft: DraftTicket, action: str, outcome: str) -> None:
+    draft.trace.append(
+        {
+            "order": len(draft.trace) + 1,
+            "step": "Human action",
+            "outcome": outcome,
+            "confidence": None,
+            "source": "human",
+            "tool": None,
+            "tool_input": {"action": action},
+            "data_read": [f"field edits recorded: {len(draft.audit)}"],
+            "model": None,
+            "latency_ms": None,
+            "detail": action,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
 
 
 def run_intake_pipeline(
@@ -730,7 +942,25 @@ def run_intake_pipeline(
         rules = default_rules()
 
     provider = deps.get("provider") or _provider()
+    token = None
+    if active_trace() is None:
+        _, token = begin_trace()
+    set_tool_runtime(customer_db=customer_db, open_tickets=open_tickets, rules=rules)
+    try:
+        return _run_intake_body(
+            input_data,
+            customer_db=customer_db,
+            open_tickets=open_tickets,
+            rules=rules,
+            deps=deps,
+            provider=provider,
+        )
+    finally:
+        if token is not None:
+            end_trace(token)
 
+
+def _run_intake_body(input_data, *, customer_db, open_tickets, rules, deps, provider):
     event = receive_and_preprocess(
         input_data,
         now_fn=_dep(deps, "now_fn", None),
@@ -771,6 +1001,7 @@ def run_intake_pipeline(
     if not customer["valid"]:
         _call_log(deps.get("log_invalid_path"), event, reason="not_msp_customer")
         draft.status = "invalid"
+        attach_trace(draft)
         return {"status": "invalid", "reason": "not_msp_customer"}
 
     duplicate = check_duplicate(
@@ -814,10 +1045,25 @@ def run_intake_pipeline(
             notify_staff_pending=_dep(deps, "notify_staff_pending", None),
         )
         if result["ok"]:
+            attach_trace(draft)
             return {"status": "submitted", "ticket": result["ticket"], "draft": draft}
         draft.route = "pending_review"
         draft.status = "pending_review"
+        record_step(
+            step="Pending review",
+            outcome="Ticket system write failed",
+            source="rule",
+            data_read=[draft.psa_error or "psa_failed"],
+        )
+        attach_trace(draft)
         return {"status": "pending_review", "reason": "psa_failed", "draft": draft}
 
     draft.status = "pending_review"
+    record_step(
+        step="Pending review",
+        outcome="Waiting for a specialist",
+        source="rule",
+        data_read=list(draft.route_reason or draft.gate_failures or []),
+    )
+    attach_trace(draft)
     return {"status": "pending_review", "draft": draft}

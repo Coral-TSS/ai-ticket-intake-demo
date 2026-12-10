@@ -79,6 +79,7 @@ class Store:
         self.psa = psa or MockPSA()
         self.drafts: dict[str, DraftTicket] = {}
         self.customer_events: list[tuple[str, str]] = []
+        self.traces: dict[str, list] = {}
         if persist_path:
             self.load()
 
@@ -87,6 +88,12 @@ class Store:
 
     def note_created(self, draft: DraftTicket) -> None:
         self.customer_events.append(("created", draft.draft_id))
+
+    def save_trace(self, steps: list) -> str:
+        trace_id = f"trace_{len(self.traces) + 1:04d}"
+        self.traces[trace_id] = steps
+        self.save()
+        return trace_id
 
     def save_draft(self, draft: DraftTicket) -> None:
         self.drafts[draft.draft_id] = draft
@@ -128,6 +135,7 @@ class Store:
             "notes": self.psa.notes,
             "drafts": [draft_to_dict(draft) for draft in self.drafts.values()],
             "customer_events": self.customer_events,
+            "traces": self.traces,
         }
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -140,6 +148,7 @@ class Store:
         self.psa.tickets = data.get("tickets") or {"TKT-1042": _seed_ticket()}
         self.psa.notes = data.get("notes") or {}
         self.customer_events = [tuple(item) for item in data.get("customer_events") or []]
+        self.traces = data.get("traces") or {}
         self.drafts = {}
         for raw in data.get("drafts") or []:
             draft = draft_from_dict(raw)
@@ -196,6 +205,8 @@ def draft_from_dict(data: dict[str, Any]) -> DraftTicket:
         status=raw.get("status") or "analyzing",
         requires_human=bool(raw.get("requires_human")),
         audit=list(raw.get("audit") or []),
+        trace=list(raw.get("trace") or []),
+        citations=list(raw.get("citations") or []),
         msp_defaults=dict(raw.get("msp_defaults") or {"board": "Service Desk", "status": "New"}),
     )
     draft.source_subject = meta.get("source_subject")

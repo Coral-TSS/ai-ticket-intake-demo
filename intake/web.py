@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -31,6 +31,7 @@ from intake.pipeline import (
     run_intake_pipeline,
     submit_to_mock_psa,
 )
+from intake.trace import begin_trace, end_trace
 from intake.store import Store
 
 load_dotenv()
@@ -183,6 +184,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
         base = {
             "request": request,
             "provider_label": app.state.provider.label,
+        "provider_notice": getattr(app.state.provider, "fallback_reason", None),
             "field_labels": FIELD_LABELS,
             "categories": CATEGORIES,
             "priorities": PRIORITIES,
@@ -195,7 +197,9 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
         store_obj: Store = app.state.store
         provider_obj = app.state.provider
         store_obj.psa.next_path = "Automatic"
-        result = run_intake_pipeline(
+        steps, token = begin_trace()
+        try:
+            result = run_intake_pipeline(
             payload,
             customer_db=None,
             open_tickets=store_obj.open_tickets(),
@@ -218,8 +222,13 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
                 "notify_staff_pending": lambda draft: None,
             },
         )
+            saved_trace = list(steps)
+        finally:
+            end_trace(token)
         draft = result.get("draft")
         if draft is not None:
+            if not draft.trace:
+                draft.trace = saved_trace
             note = getattr(provider_obj, "fallback_reason", None) or getattr(provider_obj, "last_error", None)
             if note:
                 draft.ai_note = note
@@ -227,7 +236,8 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
                 draft.intake_path = "Automatic"
             store_obj.save_draft(draft)
         else:
-            store_obj.save()
+            result = dict(result)
+            result["trace_id"] = store_obj.save_trace(saved_trace)
         return result
 
     @app.get("/", response_class=HTMLResponse)
@@ -281,7 +291,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             ticket = result["ticket"]
             draft = result["draft"]
             return RedirectResponse(
-                f"/psa/{ticket.id}?ack=1&created=1&draft={draft.draft_id}",
+                f"/tickets/{ticket.id}?ack=1&created=1&draft={draft.draft_id}",
                 status_code=303,
             )
         if status == "pending_review":
@@ -290,10 +300,11 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             suffix = f"?reason={reason}" if reason else ""
             return RedirectResponse(f"/drafts/{draft.draft_id}/outcome{suffix}", status_code=303)
         reason = result.get("reason") or "not_ticket_related"
-        return RedirectResponse(f"/outcome/invalid?reason={reason}", status_code=303)
+        trace_id = result.get("trace_id") or ""
+        return RedirectResponse(f"/outcome/invalid?reason={reason}&trace={trace_id}", status_code=303)
 
     @app.get("/outcome/invalid", response_class=HTMLResponse)
-    def invalid_outcome(request: Request, reason: str = "not_ticket_related"):
+    def invalid_outcome(request: Request, reason: str = "not_ticket_related", trace: str = ""):
         messages = {
             "not_ticket_related": "This message is not an IT support request, so no ticket was opened.",
             "not_msp_customer": "The sender is not a customer of Acme IT, so no ticket was opened.",
@@ -308,6 +319,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
                 heading="No ticket was opened",
                 detail=messages.get(reason, "No ticket was opened."),
                 draft=None,
+                trace_steps=app.state.store.traces.get(trace) or [],
                 active="submit",
             ),
         )
@@ -316,9 +328,9 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
     def pending_outcome(request: Request, draft_id: str, reason: str = ""):
         draft = app.state.store.drafts.get(draft_id)
         if draft is None:
-            return HTMLResponse("That draft is not in this demo.", status_code=404)
+            return HTMLResponse("That request was not found.", status_code=404)
         if reason == "psa_failed":
-            detail = "The mock PSA write failed. The draft is waiting for review and the original text was kept."
+            detail = "The ticket system write failed. The request is waiting for review and the original text was kept."
         else:
             detail = "A specialist will review this request. No ticket has been created yet."
         return templates.TemplateResponse(
@@ -363,7 +375,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
     def draft_detail(request: Request, draft_id: str, notice: str = "", error: str = ""):
         draft = app.state.store.drafts.get(draft_id)
         if draft is None:
-            return HTMLResponse("That draft is not in this demo.", status_code=404)
+            return HTMLResponse("That request was not found.", status_code=404)
         return _render_detail(request, draft, notice=notice, error=error, confirm_create=False, posted=None)
 
     def _render_detail(request, draft, *, notice, error, confirm_create, posted):
@@ -423,7 +435,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
     ):
         draft = app.state.store.drafts.get(draft_id)
         if draft is None:
-            return HTMLResponse("That draft is not in this demo.", status_code=404)
+            return HTMLResponse("That request was not found.", status_code=404)
         posted = {
             "summary": field_summary,
             "description": field_description,
@@ -495,12 +507,12 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
         store_obj.save_draft(draft)
         if action in ("submit", "create_new") and draft.status == "submitted" and draft.psa_ticket_id:
             return RedirectResponse(
-                f"/psa/{draft.psa_ticket_id}?ack=1&created=1&draft={draft.draft_id}",
+                f"/tickets/{draft.psa_ticket_id}?ack=1&created=1&draft={draft.draft_id}",
                 status_code=303,
             )
         if action == "attach" and draft.psa_ticket_id:
             return RedirectResponse(
-                f"/psa/{draft.psa_ticket_id}?attached=1&draft={draft.draft_id}",
+                f"/tickets/{draft.psa_ticket_id}?attached=1&draft={draft.draft_id}",
                 status_code=303,
             )
         if action == "ignore":
@@ -509,7 +521,35 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             return RedirectResponse(f"/drafts/{draft.draft_id}?notice=rejected", status_code=303)
         return RedirectResponse(f"/drafts/{draft.draft_id}", status_code=303)
 
-    @app.get("/psa", response_class=HTMLResponse)
+    @app.get("/inbox", response_class=HTMLResponse)
+    def inbox_page(request: Request, sample: str = ""):
+        chosen = SAMPLES.get(sample, {})
+        if chosen.get("panel") != "email":
+            chosen = {}
+        return templates.TemplateResponse(
+            request,
+            "inbox.html",
+            ctx(request, sample=chosen, active="inbox"),
+        )
+
+    @app.post("/inbox/upload")
+    async def inbox_upload(file: UploadFile = File(...)):
+        raw = await file.read()
+        if len(raw) > 1_000_000:
+            return HTMLResponse("That file is too large.", status_code=400)
+        text = raw.decode("utf-8", errors="replace")
+        sender, subject, body = _parse_uploaded_message(text, file.filename or "")
+        result = run(
+            {
+                "channel": "email",
+                "from": sender or "unknown@example.com",
+                "subject": subject or "(no subject)",
+                "body": body,
+            }
+        )
+        return _after_intake(result)
+
+    @app.get("/tickets", response_class=HTMLResponse)
     def psa_list(request: Request):
         tickets = list(app.state.store.psa.tickets.values())
         return templates.TemplateResponse(
@@ -518,7 +558,18 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             ctx(request, tickets=tickets, active="psa"),
         )
 
-    @app.get("/psa/{ticket_id}", response_class=HTMLResponse)
+    @app.get("/psa", include_in_schema=False)
+    def legacy_ticket_list():
+        return RedirectResponse("/tickets", status_code=307)
+
+    @app.get("/psa/{ticket_id}", include_in_schema=False)
+    def legacy_ticket(ticket_id: str, request: Request):
+        target = f"/tickets/{ticket_id}"
+        if request.url.query:
+            target = f"{target}?{request.url.query}"
+        return RedirectResponse(target, status_code=307)
+
+    @app.get("/tickets/{ticket_id}", response_class=HTMLResponse)
     def psa_ticket(
         request: Request,
         ticket_id: str,
@@ -529,7 +580,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
     ):
         record = app.state.store.psa.tickets.get(ticket_id)
         if record is None:
-            return HTMLResponse("That ticket is not in the mock PSA.", status_code=404)
+            return HTMLResponse("That ticket was not found.", status_code=404)
         notes = app.state.store.psa.notes.get(ticket_id, [])
         return templates.TemplateResponse(
             request,
@@ -555,6 +606,22 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
         return {"ok": True, "provider": app.state.provider.name}
 
     return app
+
+
+def _parse_uploaded_message(text: str, filename: str) -> tuple[str, str, str]:
+    """Read a pasted .eml or a plain text note. Missing headers stay empty."""
+    if filename.lower().endswith(".eml") or text.lstrip().lower().startswith("from:"):
+        headers: dict[str, str] = {}
+        lines = text.splitlines()
+        index = 0
+        while index < len(lines) and lines[index].strip():
+            if ":" in lines[index]:
+                key, value = lines[index].split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+            index += 1
+        body = "\n".join(lines[index + 1 :]).strip()
+        return headers.get("from", ""), headers.get("subject", ""), body or text.strip()
+    return "", filename or "", text.strip()
 
 
 app = create_app()

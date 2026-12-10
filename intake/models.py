@@ -109,6 +109,8 @@ class DraftTicket:
     status: DraftStatus = "analyzing"
     requires_human: bool = False
     audit: list[dict[str, Any]] = field(default_factory=list)
+    trace: list[dict[str, Any]] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
     msp_defaults: dict[str, str] = field(
         default_factory=lambda: {"board": "Service Desk", "status": "New"}
     )

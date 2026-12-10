@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ ticket.id }} · Mock PSA{% endblock %}
+{% block title %}{{ ticket.id }} · Tickets{% endblock %}
 {% block content %}
   {% if show_ack %}
     <p class="banner ack">We received your feedback</p>
@@ -11,10 +11,10 @@
     <p class="banner attached" role="status">Update attached to {{ ticket.id }}. No new ticket was created.</p>
   {% endif %}
 
-  <p class="crumb"><a href="/psa">Mock PSA</a></p>
+  <p class="crumb"><a href="/tickets">Tickets</a></p>
   <div class="title-row">
     <h1>{{ ticket.id }}</h1>
-    <span class="status">{{ ticket.status or ticket.path_label or "Mock PSA" }}</span>
+    <span class="status">{{ ticket.status or ticket.path_label or "Ticket" }}</span>
   </div>
   <p class="meta">{{ ticket.summary or "" }}</p>
 
@@ -34,7 +34,7 @@
     <h2>Description</h2>
     <div class="original">{{ ticket.description or "—" }}</div>
     {% if draft_id %}
-      <p><a href="/drafts/{{ draft_id }}">View analysis</a></p>
+      <p><a href="/drafts/{{ draft_id }}#processing-trace">View analysis</a></p>
     {% endif %}
   </section>
 

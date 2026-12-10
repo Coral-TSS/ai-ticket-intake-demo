@@ -28,7 +28,7 @@
     <p class="note">{{ draft.ai_note }}</p>
   {% endif %}
   {% if draft.psa_error %}
-    <p class="banner error">Mock PSA error: {{ draft.psa_error }}. The original text is unchanged.</p>
+    <p class="banner error">Ticket system error: {{ draft.psa_error }}. The original text is unchanged.</p>
   {% endif %}
 
   <form method="post" action="/drafts/{{ draft.draft_id }}/action" id="draft-form">
@@ -57,7 +57,7 @@
       </p>
       <p>Suggested action: {{ dup_action }}</p>
       <p>New information: {{ "yes" if draft.duplicate.has_new_info else "no" }}</p>
-      <p><a href="/psa/{{ draft.duplicate.target_ticket_id }}">View {{ draft.duplicate.target_ticket_id }}</a></p>
+      <p><a href="/tickets/{{ draft.duplicate.target_ticket_id }}">View {{ draft.duplicate.target_ticket_id }}</a></p>
       {% if not readonly and not confirm_create %}
         <button type="submit" name="action" value="attach">Confirm attach</button>
         <button type="submit" class="secondary" name="action" value="create_new">Create new anyway</button>
@@ -113,6 +113,16 @@
               <div class="bar" aria-hidden="true"><span style="width: {{ (field.confidence * 100)|round(0) }}%"></span></div>
               <span class="score">{{ "%.2f"|format(field.confidence) }}</span>
             </div>
+            {% if name in ["category", "priority"] and draft.citations %}
+              <div class="citations">
+                <p class="who">Documents read</p>
+                <ul>
+                  {% for item in draft.citations if item.field == name %}
+                    <li><strong>{{ item.document }}</strong> · {{ item.heading }} — {{ item.excerpt }}</li>
+                  {% endfor %}
+                </ul>
+              </div>
+            {% endif %}
             <details>
               <summary>Evidence</summary>
               {% if field.evidence %}
@@ -160,11 +170,54 @@
             <button type="submit" class="ghost" name="action" value="reject">Reject</button>
           </div>
         {% elif draft.psa_ticket_id %}
-          <p><a class="button" href="/psa/{{ draft.psa_ticket_id }}">View mock PSA ticket</a></p>
+          <p><a class="button" href="/tickets/{{ draft.psa_ticket_id }}">View ticket</a></p>
         {% endif %}
     </section>
   </div>
   </form>
+
+  <section class="card" id="processing-trace">
+    <h2>Processing trace</h2>
+    {% if draft.trace %}
+      <ol class="trace">
+        {% for step in draft.trace %}
+          <li>
+            <div class="trace-head">
+              <span class="order">{{ step.order }}</span>
+              <strong>{{ step.step }}</strong>
+              <span class="badge">{{ step.source }}</span>
+              {% if step.tool %}<code>{{ step.tool }}</code>{% endif %}
+              {% if step.model %}<span class="who">{{ step.model }}</span>{% endif %}
+              {% if step.latency_ms is not none %}<span class="who">{{ step.latency_ms }} ms</span>{% endif %}
+            </div>
+            <p>{{ step.outcome }}</p>
+            {% if step.confidence is not none %}
+              <p class="who">Confidence {{ "%.2f"|format(step.confidence) }}</p>
+            {% endif %}
+            <p class="who">{{ step.at }}</p>
+            {% if step.data_read %}
+              <details open>
+                <summary>Data read</summary>
+                <ul>
+                  {% for item in step.data_read %}
+                    <li>{{ item }}</li>
+                  {% endfor %}
+                </ul>
+              </details>
+            {% endif %}
+            {% if step.tool_input %}
+              <details>
+                <summary>Tool input</summary>
+                <pre>{{ step.tool_input }}</pre>
+              </details>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p class="empty">No processing trace was recorded.</p>
+    {% endif %}
+  </section>
 
   <section class="card">
     <h2>Clarification draft</h2>

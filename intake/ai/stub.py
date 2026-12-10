@@ -163,10 +163,13 @@ class StubProvider:
     @property
     def label(self) -> str:
         if self.fallback_reason:
-            return f"Deterministic fixture ({self.fallback_reason})"
-        return "Deterministic fixture (no API key required)"
+            return f"Rules engine (stub) · {self.fallback_reason}"
+        return "Rules engine (stub)"
 
     def relevance(self, text: str) -> float:
+        from intake.trace import note_decision_source
+
+        note_decision_source("rule")
         blob = (text or "").lower()
         hits = [word for word in _IT_WORDS if word in blob]
         if "lunch" in blob and not hits:

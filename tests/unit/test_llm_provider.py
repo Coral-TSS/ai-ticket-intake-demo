@@ -51,6 +51,60 @@ def test_unparsed_relevance_score_stays_below_the_related_threshold(monkeypatch)
     assert provider.relevance("Outlook cannot send mail") < 0.55
 
 
+def test_live_provider_tool_call_is_traced_without_network(monkeypatch):
+    """A scripted chat response exercises the tool loop. httpx.post is patched."""
+    monkeypatch.delenv("INTAKE_DISABLE_NETWORK", raising=False)
+    from intake.trace import begin_trace, end_trace
+
+    calls = {"n": 0}
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "function": {
+                                            "name": "search_knowledge_base",
+                                            "arguments": '{"query": "printer jam"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {"choices": [{"message": {"content": '{"score": 0.2, "keywords": ["printer"]}'}}]}
+
+    monkeypatch.setattr("httpx.post", lambda *args, **kwargs: Response())
+    provider = OpenAIProvider(
+        api_key="sk-test",
+        model="deepseek-flash",
+        base_url="https://api.deepseek.com",
+    )
+    steps, token = begin_trace()
+    try:
+        score = provider.relevance("printer jam on the third floor")
+    finally:
+        end_trace(token)
+    assert score == 0.2
+    assert calls["n"] == 2
+    tool_steps = [step for step in steps if step.get("tool") == "search_knowledge_base"]
+    assert tool_steps
+    assert tool_steps[0]["source"] == "model"
+    assert tool_steps[0]["model"] == "deepseek-flash"
+    assert any("Printer" in line or "printer" in line for line in tool_steps[0]["data_read"])
+
+
 def test_network_disabled_does_not_invent_a_device():
     provider = OpenAIProvider(
         api_key="sk-test",

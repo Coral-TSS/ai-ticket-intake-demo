@@ -10,7 +10,32 @@
   <h1>{{ heading }}</h1>
   <p class="lede">{{ detail }}</p>
   {% if draft %}
-    <p><a class="button" href="/drafts/{{ draft.draft_id }}">Open draft</a></p>
+    <p><a class="button" href="/drafts/{{ draft.draft_id }}#processing-trace">Open draft</a></p>
+  {% endif %}
+  {% if trace_steps %}
+    <section class="card" id="processing-trace">
+      <h2>Processing trace</h2>
+      <ol class="trace">
+        {% for step in trace_steps %}
+          <li>
+            <div class="trace-head">
+              <span class="order">{{ step.order }}</span>
+              <strong>{{ step.step }}</strong>
+              <span class="badge">{{ step.source }}</span>
+              {% if step.tool %}<code>{{ step.tool }}</code>{% endif %}
+            </div>
+            <p>{{ step.outcome }}</p>
+            {% if step.data_read %}
+              <ul>
+                {% for item in step.data_read %}
+                  <li>{{ item }}</li>
+                {% endfor %}
+              </ul>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+    </section>
   {% endif %}
   <p><a class="text-link" href="/queue">Pending review</a> · <a class="text-link" href="/">New request</a></p>
 {% endblock %}
