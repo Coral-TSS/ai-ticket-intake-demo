@@ -11,21 +11,26 @@
     <div class="wrap header-row">
       <a class="brand" href="/">
         <span class="brand-mark">Acme IT</span>
-        <span class="brand-name">AI Ticket Intake</span>
+        <span class="brand-name">Service desk</span>
       </a>
       <nav class="nav">
-        <a href="/" class="{% if active == 'submit' %}is-active{% endif %}">New request</a>
+        <a href="/" class="{% if active == 'submit' %}is-active{% endif %}">Customer portal</a>
+        <a href="/inbox" class="{% if active == 'inbox' %}is-active{% endif %}">Email intake</a>
         <a href="/queue" class="{% if active == 'queue' %}is-active{% endif %}">Pending review</a>
-        <a href="/psa" class="{% if active == 'psa' %}is-active{% endif %}">Mock PSA</a>
+        <a href="/tickets" class="{% if active == 'psa' %}is-active{% endif %}">Tickets</a>
       </nav>
+      <p class="provider-pill" title="Active AI">{{ provider_label }}</p>
     </div>
+    {% if provider_notice %}
+      <div class="wrap"><p class="banner error">AI fallback: {{ provider_notice }}</p></div>
+    {% endif %}
   </header>
   <main class="wrap">
     {% block content %}{% endblock %}
   </main>
   <footer class="site-footer">
     <div class="wrap">
-      <p>AI provider: {{ provider_label }}</p>
+      <p>Acme IT service desk · {{ provider_label }}</p>
     </div>
   </footer>
   {% block scripts %}{% endblock %}

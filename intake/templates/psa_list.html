@@ -1,8 +1,8 @@
 {% extends "base.html" %}
-{% block title %}Mock PSA · AI Ticket Intake{% endblock %}
+{% block title %}Tickets · Acme IT{% endblock %}
 {% block content %}
-  <h1>Mock PSA</h1>
-  <p class="lede">Tickets stored in this demo. TKT-1042 is the open VPN ticket used for the duplicate scenario.</p>
+  <h1>Tickets</h1>
+  <p class="lede">Service desk tickets. TKT-1042 is already open for Contoso Retail (VPN drops, In Progress).</p>
   <table class="queue">
     <thead>
       <tr>
@@ -16,7 +16,7 @@
     <tbody>
       {% for ticket in tickets %}
         <tr>
-          <td><a href="/psa/{{ ticket.id }}">{{ ticket.id }}</a></td>
+          <td><a href="/tickets/{{ ticket.id }}">{{ ticket.id }}</a></td>
           <td>{{ ticket.company or "—" }}</td>
           <td>{{ ticket.summary or "—" }}</td>
           <td>{{ ticket.status or "—" }}</td>

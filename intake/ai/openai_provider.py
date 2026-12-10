@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from intake.ai.grounding import clarification_invents_facts, grounded_field
@@ -43,39 +44,55 @@ class OpenAIProvider:
         self.last_error: str | None = None
         self.fallback_reason: str | None = None
         self._rules = StubProvider()
+        self._bundles: dict[Any, Any] = {}
 
     @property
     def label(self) -> str:
+        base = f"Live model · {self.model}"
         if self.fallback_reason:
-            return f"OpenAI-compatible ({self.model}); {self.fallback_reason}"
-        return f"OpenAI-compatible ({self.model})"
+            return f"{base} · {self.fallback_reason}"
+        return base
+
+    def _endpoint(self) -> str:
+        base = self.base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base
+        return base + "/chat/completions"
 
     def _chat(self, system: str, user: str) -> dict[str, Any] | None:
         if os.getenv("INTAKE_DISABLE_NETWORK") == "1":
             self.last_error = "Network is disabled"
             return None
-        payload_base = {
-            "model": self.model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        }
+        from intake.trace import note_decision_source, record_step
+        from intake.tools import TOOL_SPECS, dispatch_tool
+
+        note_decision_source("model")
         try:
             import httpx
-        except ImportError as exc:  # pragma: no cover - httpx is a dependency
+        except ImportError as exc:  # pragma: no cover
             self.last_error = str(exc)
             return None
 
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        use_tools = True
+        started = time.perf_counter()
         last_error = "no response"
-        for use_json_mode in (True, False):
-            payload = dict(payload_base)
-            if use_json_mode:
+        for _round in range(4):
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "temperature": 0,
+                "messages": messages,
+            }
+            if use_tools:
+                payload["tools"] = TOOL_SPECS
+            else:
                 payload["response_format"] = {"type": "json_object"}
             try:
                 response = httpx.post(
-                    f"{self.base_url}/chat/completions",
+                    self._endpoint(),
                     headers={
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
@@ -84,13 +101,76 @@ class OpenAIProvider:
                     timeout=self.timeout,
                 )
                 response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                return _parse_json_object(content)
-            except Exception as exc:  # noqa: BLE001 - provider must fail soft
+                message = response.json()["choices"][0]["message"]
+            except Exception as exc:  # noqa: BLE001 - fail soft, then retry without tools
                 last_error = str(exc)
+                if use_tools:
+                    use_tools = False
+                    self.fallback_reason = "tool calling was not accepted; retried without tools"
+                    continue
+                break
+            tool_calls = message.get("tool_calls") or []
+            if tool_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": message.get("content") or "",
+                        "tool_calls": tool_calls,
+                    }
+                )
+                for call in tool_calls:
+                    function = call.get("function") or {}
+                    name = function.get("name") or ""
+                    raw_args = function.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+                    except json.JSONDecodeError:
+                        args = {}
+                    result = dispatch_tool(name, args)
+                    record_step(
+                        step=f"Tool {name}",
+                        outcome=_tool_outcome(name, result),
+                        source="model",
+                        tool=name,
+                        tool_input=args,
+                        data_read=_tool_data_read(result),
+                        model=self.model,
+                        latency_ms=(time.perf_counter() - started) * 1000,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id") or name,
+                            "content": json.dumps(result),
+                        }
+                    )
                 continue
+            parsed = _parse_json_object(message.get("content") or "")
+            record_step(
+                step="Model call",
+                outcome="Response received" if parsed else "Unreadable model response",
+                source="model",
+                model=self.model,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                data_read=[self._endpoint()],
+            )
+            if parsed is not None:
+                return parsed
+            last_error = "model response was not JSON"
+            if use_tools:
+                use_tools = False
+                continue
+            break
         self.last_error = last_error
-        self.fallback_reason = "model unavailable; unknown fields were left empty"
+        self.fallback_reason = self.fallback_reason or "model unavailable; unknown fields were left empty"
+        record_step(
+            step="Model call",
+            outcome="Model unavailable",
+            source="model",
+            model=self.model,
+            latency_ms=(time.perf_counter() - started) * 1000,
+            detail=self.last_error,
+        )
         return None
 
     def relevance(self, text: str) -> float:
@@ -125,21 +205,33 @@ class OpenAIProvider:
 
     def extract_field(self, subject: str, body: str, field_name: str) -> FieldSuggestion:
         source = f"{subject or ''}\n{body or ''}"
-        system = _SYSTEM.format(categories=", ".join(CATEGORIES))
-        user = (
-            f"Field name: {field_name}\n"
-            f"Subject: {subject or ''}\n"
-            f"Message:\n{body or ''}\n"
-            'Return {"value": string or null, "confidence": number, "evidence": [exact quotes]}.'
-        )
-        data = self._chat(system, user)
-        if not data:
+        key = ("fields", subject or "", body or "")
+        if key not in self._bundles:
+            system = _SYSTEM.format(categories=", ".join(CATEGORIES))
+            user = (
+                f"Subject: {subject or ''}\nMessage:\n{body or ''}\n"
+                "Return one JSON object. Either a single field "
+                '{"value": string or null, "confidence": number, "evidence": [exact quotes]} '
+                "or an object keyed by field name, each value in that same shape. "
+                "Fields: summary, description, company, priority, category, contact, device, impact. "
+                "You may call tools to read the customer directory, open tickets, rules, and knowledge base. "
+                "Never invent facts that are not in the message or the tool results."
+            )
+            self._bundles[key] = self._chat(system, user)
+        bundle = self._bundles[key]
+        if not isinstance(bundle, dict):
             return FieldSuggestion(None, 0.0, [])
+        if "value" in bundle and not any(name in bundle for name in ("summary", "category", "priority", "description")):
+            payload = bundle
+        else:
+            payload = bundle.get(field_name) or {}
+            if not isinstance(payload, dict):
+                payload = {}
         return grounded_field(
             field_name=field_name,
-            value=data.get("value"),
-            confidence=data.get("confidence") or 0,
-            evidence=data.get("evidence") or [],
+            value=payload.get("value"),
+            confidence=payload.get("confidence") or 0,
+            evidence=payload.get("evidence") or [],
             source=source,
         )
 
@@ -181,14 +273,51 @@ class OpenAIProvider:
             return self._rules.detect_new_info(draft, ticket)
         return bool(data.get("has_new_info"))
 
+    def _classify(self, subject: str, body: str) -> dict[str, Any] | None:
+        key = ("classify", subject or "", body or "")
+        if key not in self._bundles:
+            from intake.tools import search_knowledge_base
+
+            passages = search_knowledge_base(f"{subject or ''}\n{body or ''}")
+            reading = "\n".join(
+                f"- {item['document']} / {item['heading']}: {item['excerpt']}" for item in passages
+            ) or "(no matching knowledge passage)"
+            self._bundles[key] = self._chat(
+                "Classify the IT request using the knowledge passages. "
+                'Return {"category": {"value", "confidence", "evidence"}, '
+                '"priority": {"value", "confidence", "evidence"}}. '
+                f"Categories: {', '.join(CATEGORIES)}. Priorities: {', '.join(PRIORITIES)}. "
+                "Evidence must be exact quotes from the customer message. "
+                "Do not invent asset tags or counts.",
+                f"Subject: {subject or ''}\nMessage:\n{body or ''}\n\nKnowledge passages read:\n{reading}",
+            )
+        data = self._bundles[key]
+        return data if isinstance(data, dict) else None
+
     def classify_category(self, subject: str, body: str, categories=None) -> FieldSuggestion:
-        suggestion = self.extract_field(subject, body, "category")
+        data = self._classify(subject, body) or {}
+        payload = data.get("category") if isinstance(data.get("category"), dict) else data
+        suggestion = grounded_field(
+            field_name="category",
+            value=payload.get("value") if isinstance(payload, dict) else None,
+            confidence=(payload.get("confidence") if isinstance(payload, dict) else 0) or 0,
+            evidence=(payload.get("evidence") if isinstance(payload, dict) else []) or [],
+            source=f"{subject or ''}\n{body or ''}",
+        )
         if suggestion.value not in CATEGORIES:
             return FieldSuggestion("Other", 0.4, [])
         return suggestion
 
     def classify_priority(self, body: str, priorities=None, subject: str = "") -> FieldSuggestion:
-        suggestion = self.extract_field(subject, body, "priority")
+        data = self._classify(subject, body) or {}
+        payload = data.get("priority") if isinstance(data.get("priority"), dict) else data
+        suggestion = grounded_field(
+            field_name="priority",
+            value=payload.get("value") if isinstance(payload, dict) else None,
+            confidence=(payload.get("confidence") if isinstance(payload, dict) else 0) or 0,
+            evidence=(payload.get("evidence") if isinstance(payload, dict) else []) or [],
+            source=body or "",
+        )
         if suggestion.value not in PRIORITIES:
             return FieldSuggestion("Low", 0.4, [])
         return suggestion
@@ -212,6 +341,36 @@ class OpenAIProvider:
         if not isinstance(text, str) or not text.strip() or clarification_invents_facts(text, original):
             return render_clarification(**kwargs)
         return text.strip()
+
+
+def _tool_outcome(name: str, result: dict[str, Any]) -> str:
+    if name == "search_knowledge_base":
+        count = len(result.get("passages") or [])
+        return f"Knowledge base returned {count} passage(s)"
+    if name == "lookup_customer":
+        if result.get("matched"):
+            return f"Directory matched {result.get('company_name')}"
+        return "Directory had no match"
+    if name == "search_existing_tickets":
+        return f"Best open ticket {result.get('best_ticket_id') or 'none'}"
+    if name == "get_gate_rules":
+        return f"Read {len(result.get('rules') or [])} gate rule(s)"
+    return name
+
+
+def _tool_data_read(result: dict[str, Any]) -> list[str]:
+    lines = []
+    for passage in result.get("passages") or []:
+        lines.append(f"{passage.get('document')} · {passage.get('heading')}: {passage.get('excerpt')}")
+    for item in result.get("compared") or []:
+        lines.append(str(item))
+    for item in result.get("checked") or []:
+        lines.append(str(item))
+    if result.get("company_name"):
+        lines.append(f"{result.get('company_id')} {result.get('company_name')} ({result.get('reason')})")
+    for rule in result.get("rules") or []:
+        lines.append(f"{rule.get('id')} {rule.get('type')}")
+    return lines or [json.dumps(result)[:400]]
 
 
 def _parse_json_object(content: str) -> dict[str, Any] | None:

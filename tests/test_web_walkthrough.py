@@ -38,11 +38,13 @@ def _draft_id(html: str) -> str:
 def test_home_page_is_english(client):
     page = client.get("/")
     assert page.status_code == 200
-    assert "AI Ticket Intake" in page.text
+    assert "Customer portal" in page.text
     assert "Jane Chen" in page.text
     assert "Contoso Retail" in page.text
-    assert "Load scenario A" in page.text
-    assert "Import email" in page.text
+    assert "Load scenario" not in page.text
+    inbox = client.get("/inbox")
+    assert "Import message" in inbox.text
+    assert "Load scenario" not in inbox.text
 
 
 def test_scenario_a_ack_then_ticket_created(client):
@@ -67,11 +69,15 @@ def test_scenario_a_ack_then_ticket_created(client):
     assert "Evidence" in analysis.text
     assert "Automatic checks" in analysis.text
     assert "Why this did not auto-submit" not in analysis.text
-    assert "co_contoso" not in analysis.text
+    assert "customer directory: co_contoso Contoso Retail" in analysis.text
     assert "0.98" in analysis.text
     assert "0.95" in analysis.text
     assert "0.92" in analysis.text
     assert "Confirm submit" not in analysis.text
+    assert "Processing trace" in analysis.text
+    assert "lookup_customer" in analysis.text
+    assert "search_knowledge_base" in analysis.text
+    assert "Category taxonomy" in analysis.text
 
 
 def test_scenario_b_missing_info_then_corrected_category(client):

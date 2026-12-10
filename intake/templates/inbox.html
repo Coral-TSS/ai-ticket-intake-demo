@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Email intake · Acme IT{% endblock %}
+{% block content %}
+  <h1>Email intake</h1>
+  <p class="lede">Paste a message that arrived in the service desk mailbox, or upload a .txt or .eml file.</p>
+  <div class="split">
+    <section class="card">
+      <h2>Paste message</h2>
+      <form method="post" action="/email">
+        <label for="email-from">From</label>
+        <input id="email-from" name="sender" type="email" required value="{{ sample.from if sample.panel == 'email' else '' }}">
+        <label for="email-subject">Subject</label>
+        <input id="email-subject" name="subject" required value="{{ sample.subject if sample.panel == 'email' else '' }}">
+        <label for="email-body">Message</label>
+        <textarea id="email-body" name="body" rows="8" required>{{ sample.body if sample.panel == 'email' else '' }}</textarea>
+        <button type="submit">Import message</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>Upload</h2>
+      <form method="post" action="/inbox/upload" enctype="multipart/form-data">
+        <label for="email-file">.txt or .eml file</label>
+        <input id="email-file" name="file" type="file" accept=".txt,.eml,text/plain,message/rfc822" required>
+        <button type="submit">Upload message</button>
+      </form>
+    </section>
+  </div>
+{% endblock %}
