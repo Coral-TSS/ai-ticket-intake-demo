@@ -155,13 +155,59 @@ def status_label(draft) -> str:
     }.get(draft.status, draft.status)
 
 
+# A one-character quote matches letters inside a <mark> tag. Skipping those
+# quotes keeps the highlight on the message text.
+_MIN_HIGHLIGHT_QUOTE_LENGTH = 2
+
+
 def highlight(source: str, quotes: list[str]) -> Markup:
-    rendered = str(escape(source or ""))
-    for quote in sorted({q for q in quotes if q and q != "agent_edit"}, key=len, reverse=True):
-        needle = str(escape(quote))
-        if needle and needle in rendered:
-            rendered = rendered.replace(needle, f"<mark>{needle}</mark>")
-    return Markup(rendered)
+    """Escape the message and wrap phrase-length evidence in mark tags.
+
+    Spans are taken from the source text, longest phrase first. The tags are
+    added only after the match, so a later quote cannot rewrite them.
+    """
+    text = source or ""
+    spans = _highlight_spans(text, _highlight_needles(quotes))
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        parts.append(str(escape(text[cursor:start])))
+        parts.append(f"<mark>{escape(text[start:end])}</mark>")
+        cursor = end
+    parts.append(str(escape(text[cursor:])))
+    return Markup("".join(parts))
+
+
+def _highlight_needles(quotes: list[str]) -> list[str]:
+    kept: list[str] = []
+    seen: set[str] = set()
+    for quote in quotes:
+        if not isinstance(quote, str) or quote in seen or quote == "agent_edit":
+            continue
+        if len(quote.strip()) < _MIN_HIGHLIGHT_QUOTE_LENGTH:
+            continue
+        seen.add(quote)
+        kept.append(quote)
+    kept.sort(key=lambda quote: (-len(quote), quote))
+    return kept
+
+
+def _highlight_spans(text: str, needles: list[str]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for needle in needles:
+        start_at = 0
+        while True:
+            found = text.find(needle, start_at)
+            if found < 0:
+                break
+            end = found + len(needle)
+            if any(found < span_end and end > span_start for span_start, span_end in spans):
+                start_at = found + 1
+                continue
+            spans.append((found, end))
+            start_at = end
+    spans.sort()
+    return spans
 
 
 def evidence_quotes(draft) -> list[str]:
