@@ -4,6 +4,11 @@ Used when LLM_PROVIDER=openai and LLM_API_KEY is set. Any endpoint that
 implements POST /chat/completions works via LLM_BASE_URL. Invalid output and
 transport errors become empty suggestions so the draft waits for review.
 Facts whose evidence is not a verbatim quote of the source text are dropped.
+
+Tool calls are limited to four rounds. If those rounds are used up and there
+is still no field JSON, one more request is sent with tools turned off so the
+model can answer from the tool results already in the conversation. That
+response is not labeled as the model being unavailable.
 """
 
 from __future__ import annotations
@@ -25,6 +30,16 @@ If the field is not supported by the message, return {{"value": null, "confidenc
 Allowed categories: {categories}.
 Allowed priorities: Low, Medium, High, Critical.
 """
+
+# Sent only after the tool rounds are exhausted. The tool results are already
+# in the conversation; this turn asks for the JSON the caller is waiting on.
+_JSON_AFTER_TOOLS = (
+    "Tool results are already in this conversation. "
+    "Do not call any more tools. "
+    "Return the field JSON object now, using those tool results and the original message."
+)
+
+_TOOL_ROUNDS = 4
 
 
 class OpenAIProvider:
@@ -80,37 +95,63 @@ class OpenAIProvider:
         use_tools = True
         started = time.perf_counter()
         last_error = "no response"
-        for _round in range(4):
+        model_responded = False
+        posted_without_tools = False
+        exited_by_break = False
+
+        def post(with_tools: bool) -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "model": self.model,
                 "temperature": 0,
                 "messages": messages,
             }
-            if use_tools:
+            if with_tools:
                 payload["tools"] = TOOL_SPECS
             else:
                 payload["response_format"] = {"type": "json_object"}
+            response = httpx.post(
+                self._endpoint(),
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            message = response.json()["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise ValueError("model response did not include a message")
+            return message
+
+        def accept_json(message: dict[str, Any]) -> dict[str, Any] | None:
+            parsed = _parse_json_object(message.get("content") or "")
+            record_step(
+                step="Model call",
+                outcome="Response received" if parsed else "Unreadable model response",
+                source="model",
+                model=self.model,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                data_read=[self._endpoint()],
+            )
+            return parsed
+
+        for _round in range(_TOOL_ROUNDS):
             try:
-                response = httpx.post(
-                    self._endpoint(),
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                message = response.json()["choices"][0]["message"]
+                message = post(use_tools)
             except Exception as exc:  # noqa: BLE001 - fail soft, then retry without tools
                 last_error = str(exc)
                 if use_tools:
                     use_tools = False
                     self.fallback_reason = "tool calling was not accepted; retried without tools"
                     continue
+                exited_by_break = True
                 break
+            if not use_tools:
+                posted_without_tools = True
             tool_calls = message.get("tool_calls") or []
             if tool_calls:
+                model_responded = True
                 messages.append(
                     {
                         "role": "assistant",
@@ -145,27 +186,48 @@ class OpenAIProvider:
                         }
                     )
                 continue
-            parsed = _parse_json_object(message.get("content") or "")
-            record_step(
-                step="Model call",
-                outcome="Response received" if parsed else "Unreadable model response",
-                source="model",
-                model=self.model,
-                latency_ms=(time.perf_counter() - started) * 1000,
-                data_read=[self._endpoint()],
-            )
+            model_responded = True
+            parsed = accept_json(message)
             if parsed is not None:
                 return parsed
             last_error = "model response was not JSON"
             if use_tools:
                 use_tools = False
                 continue
+            exited_by_break = True
             break
+
+        # The tool rounds ended before any tools-off request could return JSON.
+        # Ask once more with tools disabled. When tool results are already in
+        # the conversation, tell the model to answer from them now.
+        if model_responded and not posted_without_tools and not exited_by_break:
+            if any(item.get("role") == "tool" for item in messages):
+                messages.append({"role": "user", "content": _JSON_AFTER_TOOLS})
+            try:
+                message = post(False)
+            except Exception as exc:  # noqa: BLE001 - the model did respond earlier
+                last_error = str(exc)
+            else:
+                model_responded = True
+                parsed = accept_json(message)
+                if parsed is not None:
+                    return parsed
+                last_error = "model response was not JSON"
+
         self.last_error = last_error
-        self.fallback_reason = self.fallback_reason or "model unavailable; unknown fields were left empty"
+        if model_responded:
+            self.fallback_reason = self.fallback_reason or (
+                "model returned no field JSON; unknown fields were left empty"
+            )
+            outcome = "No field JSON"
+        else:
+            self.fallback_reason = self.fallback_reason or (
+                "model unavailable; unknown fields were left empty"
+            )
+            outcome = "Model unavailable"
         record_step(
             step="Model call",
-            outcome="Model unavailable",
+            outcome=outcome,
             source="model",
             model=self.model,
             latency_ms=(time.perf_counter() - started) * 1000,
