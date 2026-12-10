@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Draft · AI Ticket Intake{% endblock %}
+{% block content %}
+  <p class="crumb"><a href="/queue">Pending review</a></p>
+  <div class="title-row">
+    <h1>{{ draft.fields.summary.value or "Untitled draft" }}</h1>
+    <span class="status">{{ status_label }}</span>
+  </div>
+  <p class="meta">
+    Overall confidence <strong>{{ "%.2f"|format(draft.overall_confidence) }}</strong>
+    {% if draft.intake_path %} · Path: {{ draft.intake_path }}{% endif %}
+  </p>
+  <p class="badges">
+    {% for kind, label in badges %}
+      <span class="badge badge-{{ kind }}">{{ label }}</span>
+    {% endfor %}
+  </p>
+
+  {% if notice == "ignored" %}
+    <p class="banner ignored" role="status">Ignored. No ticket was created.</p>
+  {% elif notice == "rejected" %}
+    <p class="banner ignored" role="status">Rejected. No ticket was created.</p>
+  {% endif %}
+  {% if error %}
+    <p class="banner error" role="alert">{{ error }}</p>
+  {% endif %}
+  {% if draft.ai_note %}
+    <p class="note">{{ draft.ai_note }}</p>
+  {% endif %}
+  {% if draft.psa_error %}
+    <p class="banner error">Mock PSA error: {{ draft.psa_error }}. The original text is unchanged.</p>
+  {% endif %}
+
+  <form method="post" action="/drafts/{{ draft.draft_id }}/action" id="draft-form">
+  {% if confirm_create %}
+    <input type="hidden" name="confirmed" value="yes">
+  {% endif %}
+
+  {% if confirm_create and draft.duplicate %}
+    <section class="confirm" role="alert">
+      <h2>Create a new ticket anyway?</h2>
+      <p>This clears the duplicate warning for {{ draft.duplicate.target_ticket_id }} and opens a separate ticket. The existing ticket stays unchanged.</p>
+      {% if not readonly %}
+        <button type="submit" name="action" value="create_new">Confirm create new</button>
+        <a class="button secondary" href="/drafts/{{ draft.draft_id }}">Cancel</a>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {% if draft.duplicate %}
+    <section class="card duplicate-card">
+      <h2>Possible duplicate</h2>
+      <p>
+        <strong>{{ draft.duplicate.target_ticket_id }}</strong>
+        · similarity {{ "%.2f"|format(draft.duplicate.similarity) }}
+        · {{ dup_type }}
+      </p>
+      <p>Suggested action: {{ dup_action }}</p>
+      <p>New information: {{ "yes" if draft.duplicate.has_new_info else "no" }}</p>
+      <p><a href="/psa/{{ draft.duplicate.target_ticket_id }}">View {{ draft.duplicate.target_ticket_id }}</a></p>
+      {% if not readonly and not confirm_create %}
+        <button type="submit" name="action" value="attach">Confirm attach</button>
+        <button type="submit" class="secondary" name="action" value="create_new">Create new anyway</button>
+        <button type="submit" class="ghost" name="action" value="ignore">Ignore</button>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  <div class="split detail-grid">
+    <section class="card">
+      <h2>Original message</h2>
+      <p class="who">
+        {% if draft.source_channel == "email" %}
+          Email from {{ draft.source_from or "unknown" }}
+        {% else %}
+          Portal · {{ draft.portal_user_name or "signed-in user" }}
+          {% if draft.portal_user_email %} · {{ draft.portal_user_email }}{% endif %}
+        {% endif %}
+      </p>
+      <h3 class="subject">{{ original_subject }}</h3>
+      <div class="original">{{ original_body }}</div>
+    </section>
+
+    <section class="card">
+      <h2>Suggested ticket</h2>
+        {% for name in ["summary", "description", "company", "priority", "category", "source", "contact", "device", "impact"] %}
+          {% set field = draft.fields[name] %}
+          <div class="field">
+            <div class="field-label">
+              <span>{{ field_labels[name] }}</span>
+              {% if name in p0 %}<span class="req">Required</span>{% endif %}
+            </div>
+            {% if readonly or name == "source" %}
+              <p class="value">{% if name == "source" and field.value == "portal" %}Portal{% elif name == "source" and field.value == "email" %}Email{% else %}{{ field.value or "—" }}{% endif %}</p>
+            {% elif name == "description" %}
+              <textarea name="field_{{ name }}" rows="5">{{ values[name] }}</textarea>
+            {% elif name == "category" %}
+              <select name="field_{{ name }}">
+                {% for option in categories %}
+                  <option value="{{ option }}" {% if values[name] == option %}selected{% endif %}>{{ option }}</option>
+                {% endfor %}
+              </select>
+            {% elif name == "priority" %}
+              <select name="field_{{ name }}">
+                {% for option in priorities %}
+                  <option value="{{ option }}" {% if values[name] == option %}selected{% endif %}>{{ option }}</option>
+                {% endfor %}
+              </select>
+            {% else %}
+              <input name="field_{{ name }}" value="{{ values[name] }}">
+            {% endif %}
+            <div class="confidence {% if field.confidence < 0.6 %}is-low{% endif %}">
+              <div class="bar" aria-hidden="true"><span style="width: {{ (field.confidence * 100)|round(0) }}%"></span></div>
+              <span class="score">{{ "%.2f"|format(field.confidence) }}</span>
+            </div>
+            <details>
+              <summary>Evidence</summary>
+              {% if field.evidence %}
+                <ul>
+                  {% for item in field.evidence %}
+                    <li>{{ item }}</li>
+                  {% endfor %}
+                </ul>
+              {% else %}
+                <p>No evidence in the source text.</p>
+              {% endif %}
+            </details>
+          </div>
+        {% endfor %}
+
+        {% if blocking_missing %}
+          <h3>Missing fields</h3>
+          <ul>
+            {% for name in blocking_missing %}
+              <li>{{ field_labels[name] }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        {% if optional_missing %}
+          <h3>Not in the source</h3>
+          <p class="hint">Device, impact, and contact can stay empty. They do not block a ticket.</p>
+          <ul>
+            {% for name in optional_missing %}
+              <li>{{ field_labels[name] }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        {% if reasons %}
+          <h3>{% if draft.route == "auto_submit" %}Automatic checks{% else %}Why this did not auto-submit{% endif %}</h3>
+          <ul>
+            {% for reason in reasons %}
+              <li>{{ reason }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+
+        {% if not readonly and not confirm_create and not draft.duplicate %}
+          <div class="actions">
+            <button type="submit" name="action" value="submit">Confirm submit</button>
+            <button type="submit" class="ghost" name="action" value="reject">Reject</button>
+          </div>
+        {% elif draft.psa_ticket_id %}
+          <p><a class="button" href="/psa/{{ draft.psa_ticket_id }}">View mock PSA ticket</a></p>
+        {% endif %}
+    </section>
+  </div>
+  </form>
+
+  <section class="card">
+    <h2>Clarification draft</h2>
+    {% if draft.clarification_draft %}
+      <textarea id="clarification" readonly rows="8">{{ draft.clarification_draft }}</textarea>
+      <button type="button" id="copy-clarification">Copy</button>
+      <p class="hint">Not sent automatically. Copy it into your reply.</p>
+    {% else %}
+      <p class="empty">No clarification draft. The note was specific enough.</p>
+    {% endif %}
+  </section>
+{% endblock %}
+{% block scripts %}
+<script>
+  const copyButton = document.getElementById("copy-clarification");
+  if (copyButton) {
+    copyButton.addEventListener("click", async () => {
+      const text = document.getElementById("clarification").value;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyButton.textContent = "Copied";
+      } catch (err) {
+        copyButton.textContent = "Select the text to copy";
+      }
+    });
+  }
+</script>
+{% endblock %}

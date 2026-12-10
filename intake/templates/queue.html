@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Pending review · AI Ticket Intake{% endblock %}
+{% block content %}
+  <h1>Pending review</h1>
+  <p class="lede">Drafts that did not pass the automatic checks. Badges show what the AI found.</p>
+  {% if pending %}
+    <table class="queue">
+      <thead>
+        <tr>
+          <th>Received</th>
+          <th>Company</th>
+          <th>Summary</th>
+          <th>Badges</th>
+          <th>Open</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for draft in pending %}
+          <tr>
+            <td>{{ draft.received_at.strftime("%Y-%m-%d %H:%M UTC") if draft.received_at else "—" }}</td>
+            <td>{{ draft.fields.company.value or "—" }}</td>
+            <td>{{ draft.fields.summary.value or "(no summary)" }}</td>
+            <td>
+              {% for kind, label in badges_for(draft) %}
+                <span class="badge badge-{{ kind }}">{{ label }}</span>
+              {% endfor %}
+            </td>
+            <td><a href="/drafts/{{ draft.draft_id }}">Open</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">No drafts are waiting for review.</p>
+  {% endif %}
+
+  {% if closed %}
+    <h2>Closed drafts</h2>
+    <ul class="closed">
+      {% for draft in closed %}
+        <li>
+          <a href="/drafts/{{ draft.draft_id }}">{{ draft.fields.summary.value or draft.draft_id }}</a>
+          <span class="status">{{ status_label(draft) }}</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+{% endblock %}

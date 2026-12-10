@@ -1,0 +1,571 @@
+"""Four-page demo: customer submit, pending queue, draft detail, mock PSA."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
+
+from intake.ai.provider import get_provider
+from intake.demo_data import (
+    PORTAL_USER,
+    SCENARIO_A_BODY,
+    SCENARIO_A_SUBJECT,
+    SCENARIO_B_BODY,
+    SCENARIO_B_SUBJECT,
+    SCENARIO_C_BODY,
+    SCENARIO_C_SUBJECT,
+    UNRELATED_BODY,
+    UNRELATED_SUBJECT,
+)
+from intake.models import CATEGORIES, PRIORITIES, P0_REQUIRED
+from intake.pipeline import (
+    AgentActionError,
+    apply_agent_action,
+    run_intake_pipeline,
+    submit_to_mock_psa,
+)
+from intake.store import Store
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+FIELD_LABELS = {
+    "summary": "Summary",
+    "description": "Description",
+    "company": "Company",
+    "priority": "Priority",
+    "category": "Category",
+    "source": "Source",
+    "contact": "Contact",
+    "device": "Device",
+    "impact": "Impact",
+}
+EDITABLE_FIELDS = [
+    "summary",
+    "description",
+    "company",
+    "priority",
+    "category",
+    "contact",
+    "device",
+    "impact",
+]
+GATE_REASONS = {
+    "g_conf": "Overall confidence is below 0.85",
+    "g_cat": "Security Incident cannot be submitted automatically",
+    "g_comp": "Required information is incomplete or unclear",
+    "g_dup": "A possible duplicate has not been resolved",
+    "g_cust": "The sender is not a matched customer",
+    "all_gates_passed": "All automatic checks passed",
+    "secondary_review_ok": "Secondary review passed",
+}
+DUP_TYPES = {
+    "same_source_followup": "Same-source follow-up",
+    "multi_source": "Multiple sources",
+}
+DUP_ACTIONS = {
+    "attach": "Attach to the existing ticket",
+    "ignore": "Ignore (no new information)",
+    "create_new": "Create a new ticket",
+}
+SAMPLES = {
+    "a": {
+        "panel": "portal",
+        "subject": SCENARIO_A_SUBJECT,
+        "body": SCENARIO_A_BODY,
+    },
+    "b": {
+        "panel": "email",
+        "from": "alex@contoso.com",
+        "subject": SCENARIO_B_SUBJECT,
+        "body": SCENARIO_B_BODY,
+    },
+    "c": {
+        "panel": "email",
+        "from": "jane.chen@contoso.com",
+        "subject": SCENARIO_C_SUBJECT,
+        "body": SCENARIO_C_BODY,
+    },
+    "unrelated": {
+        "panel": "email",
+        "from": "jane.chen@contoso.com",
+        "subject": UNRELATED_SUBJECT,
+        "body": UNRELATED_BODY,
+    },
+}
+
+
+def explain_reason(code: str) -> str:
+    if code in GATE_REASONS:
+        return GATE_REASONS[code]
+    if ":" in code:
+        field_name, kind = code.split(":", 1)
+        label = FIELD_LABELS.get(field_name, field_name.replace("_", " ").capitalize())
+        return {
+            "empty": f"{label} is empty",
+            "no_evidence": f"{label} has no source evidence",
+            "low_confidence": f"{label} confidence is below 0.70",
+        }.get(kind, code)
+    return code
+
+
+def badges_for(draft) -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    if (not draft.complete) or ("incomplete" in draft.flags):
+        items.append(("missing", "Missing fields"))
+    if draft.duplicate is not None or "duplicate_candidate" in draft.flags:
+        items.append(("duplicate", "Possible duplicate"))
+    category = draft.fields["category"].confidence
+    priority = draft.fields["priority"].confidence
+    low = (
+        "unclear_issue_or_category" in draft.flags
+        or category < 0.60
+        or priority < 0.60
+        or draft.overall_confidence < 0.85
+    )
+    if category < 0.60:
+        items.append(("low", "Low confidence category"))
+    elif low:
+        items.append(("low", "Low confidence"))
+    if draft.psa_error or "psa_failed" in draft.flags:
+        items.append(("error", "PSA error"))
+    return items
+
+
+def status_label(draft) -> str:
+    if draft.status == "rejected" and "ignored" in draft.flags:
+        return "Ignored"
+    return {
+        "pending_review": "Pending review",
+        "submitted": "Submitted",
+        "attached": "Attached",
+        "rejected": "Rejected",
+        "invalid": "Not a ticket",
+        "analyzing": "Analyzing",
+    }.get(draft.status, draft.status)
+
+
+def highlight(source: str, quotes: list[str]) -> Markup:
+    rendered = str(escape(source or ""))
+    for quote in sorted({q for q in quotes if q and q != "agent_edit"}, key=len, reverse=True):
+        needle = str(escape(quote))
+        if needle and needle in rendered:
+            rendered = rendered.replace(needle, f"<mark>{needle}</mark>")
+    return Markup(rendered)
+
+
+def evidence_quotes(draft) -> list[str]:
+    quotes: list[str] = []
+    for field in draft.fields.values():
+        for item in field.evidence or []:
+            if item and item != "agent_edit" and not item.startswith("channel="):
+                quotes.append(item)
+    return quotes
+
+
+def create_app(store: Store | None = None, provider=None) -> FastAPI:
+    app = FastAPI(title="AI Ticket Intake")
+    app.state.store = store or Store(persist_path=os.getenv("INTAKE_STORE_PATH", "data/intake-store.json"))
+    app.state.provider = provider or get_provider()
+    static_dir = BASE_DIR / "static"
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    def ctx(request: Request, **extra):
+        base = {
+            "request": request,
+            "provider_label": app.state.provider.label,
+            "field_labels": FIELD_LABELS,
+            "categories": CATEGORIES,
+            "priorities": PRIORITIES,
+            "p0": P0_REQUIRED,
+        }
+        base.update(extra)
+        return base
+
+    def run(payload: dict) -> dict:
+        store_obj: Store = app.state.store
+        provider_obj = app.state.provider
+        store_obj.psa.next_path = "Automatic"
+        result = run_intake_pipeline(
+            payload,
+            customer_db=None,
+            open_tickets=store_obj.open_tickets(),
+            rules=None,
+            deps={
+                "provider": provider_obj,
+                "relevance_model": provider_obj.relevance,
+                "top_keywords": provider_obj.top_keywords,
+                "extract_field": provider_obj.extract_field,
+                "similarity": provider_obj.similarity,
+                "same_source": provider_obj.same_source,
+                "detect_new_info": provider_obj.detect_new_info,
+                "classify_category": provider_obj.classify_category,
+                "classify_priority": provider_obj.classify_priority,
+                "render_clarification_template": provider_obj.render_clarification,
+                "mock_psa": store_obj.psa,
+                "send_customer_ack": store_obj.note_ack,
+                "notify_customer_created": store_obj.note_created,
+                "notify_staff_created": lambda draft: None,
+                "notify_staff_pending": lambda draft: None,
+            },
+        )
+        draft = result.get("draft")
+        if draft is not None:
+            note = getattr(provider_obj, "fallback_reason", None) or getattr(provider_obj, "last_error", None)
+            if note:
+                draft.ai_note = note
+            if result.get("status") == "submitted":
+                draft.intake_path = "Automatic"
+            store_obj.save_draft(draft)
+        else:
+            store_obj.save()
+        return result
+
+    @app.get("/", response_class=HTMLResponse)
+    def customer_page(request: Request, sample: str = ""):
+        chosen = SAMPLES.get(sample, {})
+        return templates.TemplateResponse(
+            request,
+            "submit.html",
+            ctx(
+                request,
+                portal_user=PORTAL_USER,
+                sample=chosen,
+                active="submit",
+            ),
+        )
+
+    @app.post("/submit")
+    def submit_portal(
+        subject: str = Form(""),
+        body: str = Form(""),
+    ):
+        result = run(
+            {
+                "channel": "portal",
+                "subject": subject,
+                "body": body,
+                "user": PORTAL_USER,
+            }
+        )
+        return _after_intake(result)
+
+    @app.post("/email")
+    def submit_email(
+        sender: str = Form(""),
+        subject: str = Form(""),
+        body: str = Form(""),
+    ):
+        result = run(
+            {
+                "channel": "email",
+                "from": sender,
+                "subject": subject,
+                "body": body,
+            }
+        )
+        return _after_intake(result)
+
+    def _after_intake(result: dict):
+        status = result.get("status")
+        if status == "submitted":
+            ticket = result["ticket"]
+            draft = result["draft"]
+            return RedirectResponse(
+                f"/psa/{ticket.id}?ack=1&created=1&draft={draft.draft_id}",
+                status_code=303,
+            )
+        if status == "pending_review":
+            draft = result["draft"]
+            reason = result.get("reason") or ""
+            suffix = f"?reason={reason}" if reason else ""
+            return RedirectResponse(f"/drafts/{draft.draft_id}/outcome{suffix}", status_code=303)
+        reason = result.get("reason") or "not_ticket_related"
+        return RedirectResponse(f"/outcome/invalid?reason={reason}", status_code=303)
+
+    @app.get("/outcome/invalid", response_class=HTMLResponse)
+    def invalid_outcome(request: Request, reason: str = "not_ticket_related"):
+        messages = {
+            "not_ticket_related": "This message is not an IT support request, so no ticket was opened.",
+            "not_msp_customer": "The sender is not a customer of Acme IT, so no ticket was opened.",
+        }
+        return templates.TemplateResponse(
+            request,
+            "outcome.html",
+            ctx(
+                request,
+                ack=True,
+                ticket_created=False,
+                heading="No ticket was opened",
+                detail=messages.get(reason, "No ticket was opened."),
+                draft=None,
+                active="submit",
+            ),
+        )
+
+    @app.get("/drafts/{draft_id}/outcome", response_class=HTMLResponse)
+    def pending_outcome(request: Request, draft_id: str, reason: str = ""):
+        draft = app.state.store.drafts.get(draft_id)
+        if draft is None:
+            return HTMLResponse("That draft is not in this demo.", status_code=404)
+        if reason == "psa_failed":
+            detail = "The mock PSA write failed. The draft is waiting for review and the original text was kept."
+        else:
+            detail = "A specialist will review this request. No ticket has been created yet."
+        return templates.TemplateResponse(
+            request,
+            "outcome.html",
+            ctx(
+                request,
+                ack=True,
+                ticket_created=False,
+                heading="Waiting for review",
+                detail=detail,
+                draft=draft,
+                active="queue",
+            ),
+        )
+
+    @app.get("/queue", response_class=HTMLResponse)
+    def queue_page(request: Request):
+        drafts = list(app.state.store.drafts.values())
+        pending = [d for d in drafts if d.status == "pending_review"]
+        closed = [d for d in drafts if d.status != "pending_review"]
+
+        def _when(item):
+            value = getattr(item, "received_at", None)
+            return value.isoformat() if hasattr(value, "isoformat") else ""
+
+        pending.sort(key=_when, reverse=True)
+        return templates.TemplateResponse(
+            request,
+            "queue.html",
+            ctx(
+                request,
+                pending=pending,
+                closed=closed,
+                badges_for=badges_for,
+                status_label=status_label,
+                active="queue",
+            ),
+        )
+
+    @app.get("/drafts/{draft_id}", response_class=HTMLResponse)
+    def draft_detail(request: Request, draft_id: str, notice: str = "", error: str = ""):
+        draft = app.state.store.drafts.get(draft_id)
+        if draft is None:
+            return HTMLResponse("That draft is not in this demo.", status_code=404)
+        return _render_detail(request, draft, notice=notice, error=error, confirm_create=False, posted=None)
+
+    def _render_detail(request, draft, *, notice, error, confirm_create, posted):
+        readonly = draft.status in ("submitted", "attached", "rejected")
+        blocking_missing = [name for name in draft.missing_fields if name in P0_REQUIRED]
+        optional_missing = [name for name in draft.missing_fields if name not in P0_REQUIRED]
+        values = {}
+        for name in EDITABLE_FIELDS:
+            current = draft.fields[name].value or ""
+            if posted and name in posted and posted[name] is not None:
+                current = posted[name]
+            values[name] = current
+        return templates.TemplateResponse(
+            request,
+            "detail.html",
+            ctx(
+                request,
+                draft=draft,
+                readonly=readonly,
+                values=values,
+                badges=badges_for(draft),
+                status_label=status_label(draft),
+                reasons=[explain_reason(item) for item in (draft.route_reason or [])],
+                dup_type=DUP_TYPES.get(getattr(draft.duplicate, "dup_type", ""), ""),
+                dup_action=DUP_ACTIONS.get(getattr(draft.duplicate, "action", ""), ""),
+                original_subject=highlight(
+                    getattr(draft, "source_subject", "") or "",
+                    evidence_quotes(draft),
+                ),
+                original_body=highlight(
+                    getattr(draft, "source_body", "") or "",
+                    evidence_quotes(draft),
+                ),
+                notice=notice,
+                error=error,
+                confirm_create=confirm_create,
+                blocking_missing=blocking_missing,
+                optional_missing=optional_missing,
+                active="queue",
+            ),
+        )
+
+    @app.post("/drafts/{draft_id}/action")
+    def draft_action(
+        request: Request,
+        draft_id: str,
+        action: str = Form(...),
+        confirmed: str = Form(""),
+        field_summary: str | None = Form(None),
+        field_description: str | None = Form(None),
+        field_company: str | None = Form(None),
+        field_priority: str | None = Form(None),
+        field_category: str | None = Form(None),
+        field_contact: str | None = Form(None),
+        field_device: str | None = Form(None),
+        field_impact: str | None = Form(None),
+    ):
+        draft = app.state.store.drafts.get(draft_id)
+        if draft is None:
+            return HTMLResponse("That draft is not in this demo.", status_code=404)
+        posted = {
+            "summary": field_summary,
+            "description": field_description,
+            "company": field_company,
+            "priority": field_priority,
+            "category": field_category,
+            "contact": field_contact,
+            "device": field_device,
+            "impact": field_impact,
+        }
+        if action == "create_new" and confirmed != "yes":
+            return _render_detail(
+                request,
+                draft,
+                notice="",
+                error="",
+                confirm_create=True,
+                posted=posted,
+            )
+
+        edits = {name: value for name, value in posted.items() if value is not None}
+        store_obj: Store = app.state.store
+        if action in ("submit", "create_new"):
+            store_obj.psa.next_path = "Human review"
+            draft.intake_path = "Human review"
+
+        def _attach(ticket_id, current):
+            store_obj.psa.add_note(ticket_id, current)
+            return {"ok": True, "ticket_id": ticket_id}
+
+        try:
+            apply_agent_action(
+                draft,
+                action,
+                edits,
+                submit_to_mock_psa_fn=lambda current: submit_to_mock_psa(
+                    current,
+                    mock_psa=store_obj.psa,
+                    notify_customer_created=store_obj.note_created,
+                    notify_staff_created=lambda item: None,
+                    notify_staff_pending=lambda item: None,
+                ),
+                attach_to_existing=_attach,
+            )
+        except AgentActionError as exc:
+            store_obj.psa.next_path = "Automatic"
+            text = str(exc)
+            if text == "unresolved duplicate":
+                message = (
+                    "This draft still matches an open ticket. "
+                    "Attach it, ignore it, or use Create new anyway."
+                )
+            elif text.startswith("missing "):
+                field_name = text.split(" ", 1)[1]
+                message = f"{FIELD_LABELS.get(field_name, field_name)} is required before you can submit."
+            elif "duplicate" in text:
+                message = "There is no duplicate ticket to attach to."
+            else:
+                message = "That action could not be completed."
+            return _render_detail(
+                request,
+                draft,
+                notice="",
+                error=message,
+                confirm_create=False,
+                posted=posted,
+            )
+
+        store_obj.save_draft(draft)
+        if action in ("submit", "create_new") and draft.status == "submitted" and draft.psa_ticket_id:
+            return RedirectResponse(
+                f"/psa/{draft.psa_ticket_id}?ack=1&created=1&draft={draft.draft_id}",
+                status_code=303,
+            )
+        if action == "attach" and draft.psa_ticket_id:
+            return RedirectResponse(
+                f"/psa/{draft.psa_ticket_id}?attached=1&draft={draft.draft_id}",
+                status_code=303,
+            )
+        if action == "ignore":
+            return RedirectResponse(f"/drafts/{draft.draft_id}?notice=ignored", status_code=303)
+        if action == "reject":
+            return RedirectResponse(f"/drafts/{draft.draft_id}?notice=rejected", status_code=303)
+        return RedirectResponse(f"/drafts/{draft.draft_id}", status_code=303)
+
+    @app.get("/psa", response_class=HTMLResponse)
+    def psa_list(request: Request):
+        tickets = list(app.state.store.psa.tickets.values())
+        return templates.TemplateResponse(
+            request,
+            "psa_list.html",
+            ctx(request, tickets=tickets, active="psa"),
+        )
+
+    @app.get("/psa/{ticket_id}", response_class=HTMLResponse)
+    def psa_ticket(
+        request: Request,
+        ticket_id: str,
+        ack: int = 0,
+        created: int = 0,
+        attached: int = 0,
+        draft: str = "",
+    ):
+        record = app.state.store.psa.tickets.get(ticket_id)
+        if record is None:
+            return HTMLResponse("That ticket is not in the mock PSA.", status_code=404)
+        notes = app.state.store.psa.notes.get(ticket_id, [])
+        return templates.TemplateResponse(
+            request,
+            "psa.html",
+            ctx(
+                request,
+                ticket=record,
+                notes=notes,
+                show_ack=bool(ack),
+                show_created=bool(created),
+                show_attached=bool(attached),
+                draft_id=draft,
+                active="psa",
+            ),
+        )
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return Response(status_code=204)
+
+    @app.get("/health")
+    def health():
+        return {"ok": True, "provider": app.state.provider.name}
+
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("intake.web:app", host="0.0.0.0", port=port, reload=False)
+
+
+if __name__ == "__main__":
+    main()
