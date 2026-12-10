@@ -149,6 +149,7 @@ def test_e2e_scenario_c_duplicate_attach(
     assert draft.duplicate.dup_type == "same_source_followup"
     assert draft.duplicate.action == "attach"
     assert draft.duplicate.target_ticket_id == "TKT-1042"
+    assert draft.duplicate.target_kind == "ticket"
     assert draft.clarification_draft in (None, "")
 
     attached = []

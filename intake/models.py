@@ -78,6 +78,10 @@ class DuplicateSuggestion:
     similarity: float
     dup_type: DupType
     has_new_info: bool
+    # "ticket" is an open PSA ticket. "pending_draft" is an earlier intake that
+    # is still waiting for review. target_ticket_id then holds that draft id.
+    target_kind: Literal["ticket", "pending_draft"] = "ticket"
+    target_summary: str = ""
 
 
 @dataclass

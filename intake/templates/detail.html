@@ -39,7 +39,11 @@
   {% if confirm_create and draft.duplicate %}
     <section class="confirm" role="alert">
       <h2>Create a new ticket anyway?</h2>
-      <p>This clears the duplicate warning for {{ draft.duplicate.target_ticket_id }} and opens a separate ticket. The existing ticket stays unchanged.</p>
+      {% if draft.duplicate.target_kind == "pending_draft" %}
+        <p>This clears the duplicate warning for {{ draft.duplicate.target_ticket_id }} and opens a separate ticket. That earlier request stays in the queue.</p>
+      {% else %}
+        <p>This clears the duplicate warning for {{ draft.duplicate.target_ticket_id }} and opens a separate ticket. The existing ticket stays unchanged.</p>
+      {% endif %}
       {% if not readonly %}
         <button type="submit" name="action" value="create_new">Confirm create new</button>
         <a class="button secondary" href="/drafts/{{ draft.draft_id }}">Cancel</a>
@@ -47,7 +51,36 @@
     </section>
   {% endif %}
 
-  {% if draft.duplicate %}
+  {% if draft.duplicate and draft.duplicate.target_kind == "pending_draft" %}
+    <section class="card duplicate-card">
+      <h2>Possible duplicate</h2>
+      <p>This matches an earlier request that was still waiting for review when this intake arrived. It is not an open ticket.</p>
+      <p>
+        <strong>{{ earlier_request.summary if earlier_request else draft.duplicate.target_summary }}</strong>
+        · {{ draft.duplicate.target_ticket_id }}
+        · similarity {{ "%.2f"|format(draft.duplicate.similarity) }}
+        · {{ dup_type }}
+      </p>
+      {% if earlier_request and earlier_request.found %}
+        <p>
+          Earlier request: {{ earlier_request.channel }} from {{ earlier_request.who }}{% if earlier_request.when %}, received {{ earlier_request.when }}{% endif %}.
+          Current status: {{ earlier_request.status }}.
+        </p>
+      {% elif earlier_request %}
+        <p>The earlier request {{ earlier_request.id }} is no longer in the queue. Summary when this match was found: {{ earlier_request.summary }}.</p>
+      {% endif %}
+      <p>Suggested action: {{ dup_action }}</p>
+      <p>New information: {{ "yes" if draft.duplicate.has_new_info else "no" }}</p>
+      <p>There is no ticket to attach this to. Attaching is not available until the earlier request has been submitted as a ticket.</p>
+      {% if earlier_request and earlier_request.found %}
+        <p><a href="/drafts/{{ draft.duplicate.target_ticket_id }}">Open the earlier request</a></p>
+      {% endif %}
+      {% if not readonly and not confirm_create %}
+        <button type="submit" class="secondary" name="action" value="create_new">Create new anyway</button>
+        <button type="submit" class="ghost" name="action" value="ignore">Ignore</button>
+      {% endif %}
+    </section>
+  {% elif draft.duplicate %}
     <section class="card duplicate-card">
       <h2>Possible duplicate</h2>
       <p>
