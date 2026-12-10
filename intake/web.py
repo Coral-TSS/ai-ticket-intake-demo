@@ -105,6 +105,62 @@ SAMPLES = {
 }
 
 
+def duplicate_action_text(duplicate) -> str:
+    """English label for the suggested duplicate action.
+
+    Attach is only meaningful for an open ticket. A pending draft has no
+    ticket to attach to, so the label tells the reviewer what to do instead.
+    """
+    if duplicate is None:
+        return ""
+    if getattr(duplicate, "target_kind", "ticket") == "pending_draft":
+        if duplicate.has_new_info:
+            return (
+                "Review the earlier request. This message may add detail, "
+                "and it cannot be attached until that request is a ticket."
+            )
+        return "Ignore this submission. The earlier request already covers it."
+    return DUP_ACTIONS.get(duplicate.action, "")
+
+
+def earlier_pending_request(store: Store, duplicate) -> dict | None:
+    """Describe the pending draft a duplicate points at, for the review page."""
+    if duplicate is None or getattr(duplicate, "target_kind", "ticket") != "pending_draft":
+        return None
+    target = store.drafts.get(duplicate.target_ticket_id)
+    summary = (getattr(duplicate, "target_summary", None) or "").strip() or "Earlier request"
+    channel = "Pending review"
+    who = ""
+    when = ""
+    status = "no longer in the queue"
+    found = target is not None
+    if target is not None:
+        field = target.fields.get("summary") if target.fields else None
+        if field is not None and field.value:
+            summary = field.value
+        if getattr(target, "source_channel", None) == "email":
+            channel = "Email intake"
+            who = getattr(target, "source_from", None) or "unknown sender"
+        else:
+            channel = "Customer portal"
+            name = getattr(target, "portal_user_name", None) or "signed-in user"
+            email = getattr(target, "portal_user_email", None)
+            who = f"{name} ({email})" if email else name
+        received = getattr(target, "received_at", None)
+        if hasattr(received, "strftime"):
+            when = received.strftime("%Y-%m-%d %H:%M UTC")
+        status = status_label(target)
+    return {
+        "id": duplicate.target_ticket_id,
+        "summary": summary,
+        "channel": channel,
+        "who": who,
+        "when": when,
+        "status": status,
+        "found": found,
+    }
+
+
 def explain_reason(code: str) -> str:
     if code in GATE_REASONS:
         return GATE_REASONS[code]
@@ -249,6 +305,7 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             payload,
             customer_db=None,
             open_tickets=store_obj.open_tickets(),
+            pending_drafts=store_obj.pending_drafts(),
             rules=None,
             deps={
                 "provider": provider_obj,
@@ -446,7 +503,8 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
                 status_label=status_label(draft),
                 reasons=[explain_reason(item) for item in (draft.route_reason or [])],
                 dup_type=DUP_TYPES.get(getattr(draft.duplicate, "dup_type", ""), ""),
-                dup_action=DUP_ACTIONS.get(getattr(draft.duplicate, "action", ""), ""),
+                dup_action=duplicate_action_text(draft.duplicate),
+                earlier_request=earlier_pending_request(app.state.store, draft.duplicate),
                 original_subject=highlight(
                     getattr(draft, "source_subject", "") or "",
                     evidence_quotes(draft),
@@ -530,9 +588,21 @@ def create_app(store: Store | None = None, provider=None) -> FastAPI:
             store_obj.psa.next_path = "Automatic"
             text = str(exc)
             if text == "unresolved duplicate":
+                if getattr(draft.duplicate, "target_kind", "ticket") == "pending_draft":
+                    message = (
+                        "This request still matches an earlier request that is waiting for review. "
+                        "Ignore it, or use Create new anyway."
+                    )
+                else:
+                    message = (
+                        "This draft still matches an open ticket. "
+                        "Attach it, ignore it, or use Create new anyway."
+                    )
+            elif text == "pending draft is not a ticket":
                 message = (
-                    "This draft still matches an open ticket. "
-                    "Attach it, ignore it, or use Create new anyway."
+                    "This matches a request that is still waiting for review, "
+                    "so it cannot be attached to a ticket. "
+                    "Open the earlier request, ignore this one, or use Create new anyway."
                 )
             elif text.startswith("missing "):
                 field_name = text.split(" ", 1)[1]

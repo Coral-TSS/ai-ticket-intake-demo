@@ -283,3 +283,107 @@ def test_duplicate_no_new_info_suggests_ignore_pending(
     )
     assert result["status"] == "pending_review"
     assert result["draft"].duplicate.action == "ignore"
+    assert result["draft"].duplicate.target_kind == "ticket"
+
+
+FINANCE_SUBJECT = "Finance shared drive will not open"
+FINANCE_BODY = (
+    "Since 8:30 AM today, the Finance shared drive will not open on my laptop. "
+    "I get an access denied message. Three people on the Finance team see the same error. "
+    "We need those files for a client report this afternoon. Please help."
+)
+
+
+def _finance_portal() -> dict:
+    return {
+        "channel": "portal",
+        "subject": FINANCE_SUBJECT,
+        "body": FINANCE_BODY,
+        "user": {
+            "name": "Jane Chen",
+            "email": "jane.chen@contoso.com",
+            "company_id": "co_contoso",
+        },
+    }
+
+
+def _finance_email() -> dict:
+    return {
+        "channel": "email",
+        "from": "jane.chen@contoso.com",
+        "subject": FINANCE_SUBJECT,
+        "body": FINANCE_BODY,
+    }
+
+
+def test_pending_portal_draft_is_matched_by_a_later_email(
+    customer_db, open_tickets, acme_gate_rules
+):
+    """Two identical intakes that both stay in review must see each other.
+
+    The first stays pending because confidence is below the auto-submit gate,
+    so it is never written as a PSA ticket. The email intake is the same text.
+    """
+    first = run_intake_pipeline(
+        _finance_portal(),
+        customer_db=customer_db,
+        open_tickets=open_tickets,
+        rules=acme_gate_rules,
+    )
+    assert first["status"] == "pending_review"
+    earlier = first["draft"]
+    assert earlier.status == "pending_review"
+    assert earlier.psa_ticket_id is None
+    assert earlier.duplicate is None
+
+    second = run_intake_pipeline(
+        _finance_email(),
+        customer_db=customer_db,
+        open_tickets=open_tickets,
+        rules=acme_gate_rules,
+        pending_drafts=[earlier],
+    )
+    assert second["status"] == "pending_review"
+    draft = second["draft"]
+    assert draft.draft_id != earlier.draft_id
+    assert draft.duplicate is not None
+    assert draft.duplicate.target_kind == "pending_draft"
+    assert draft.duplicate.target_ticket_id == earlier.draft_id
+    assert draft.duplicate.similarity >= 0.80
+    assert draft.duplicate.similarity == 1.0
+    assert "duplicate_candidate" in draft.flags
+    assert "g_dup" in (draft.gate_failures or [])
+    step = next(item for item in draft.trace if item["step"] == "Duplicate check")
+    assert step["confidence"] >= 0.80
+    assert "No duplicate" not in step["outcome"]
+    assert earlier.draft_id in step["outcome"]
+    assert any(
+        line.startswith("pending draft ") and earlier.draft_id in line
+        for line in step["data_read"]
+    )
+    assert any("TKT-1042" in line for line in step["data_read"])
+    assert all(draft.draft_id not in line for line in step["data_read"])
+
+
+def test_open_ticket_duplicate_still_wins_over_a_weaker_pending_draft(
+    scenario_c_input, customer_db, open_tickets, acme_gate_rules
+):
+    pending = run_intake_pipeline(
+        _finance_portal(),
+        customer_db=customer_db,
+        open_tickets=open_tickets,
+        rules=acme_gate_rules,
+    )["draft"]
+    result = run_intake_pipeline(
+        scenario_c_input,
+        customer_db=customer_db,
+        open_tickets=open_tickets,
+        rules=acme_gate_rules,
+        pending_drafts=[pending],
+    )
+    draft = result["draft"]
+    assert draft.duplicate is not None
+    assert draft.duplicate.target_kind == "ticket"
+    assert draft.duplicate.target_ticket_id == "TKT-1042"
+    assert draft.duplicate.similarity == 0.91
+    assert draft.duplicate.action == "attach"

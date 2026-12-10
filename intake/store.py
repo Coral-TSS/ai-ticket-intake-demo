@@ -100,6 +100,7 @@ class Store:
         self.save()
 
     def open_tickets(self) -> list[MockExistingTicket]:
+        """Open PSA tickets only. Pending drafts are listed by pending_drafts()."""
         tickets = default_open_tickets()
         for ticket_id, record in self.psa.tickets.items():
             if ticket_id == "TKT-1042":
@@ -123,6 +124,23 @@ class Store:
                 )
             )
         return tickets
+
+    def pending_drafts(self) -> list[DraftTicket]:
+        """Intakes still waiting for review, oldest first.
+
+        Duplicate checking compares a new intake with these drafts. A draft
+        that was submitted is already represented by its PSA ticket.
+        """
+        waiting = [draft for draft in self.drafts.values() if draft.status == "pending_review"]
+
+        def _when(draft: DraftTicket) -> str:
+            received = getattr(draft, "received_at", None)
+            if isinstance(received, datetime):
+                return received.isoformat()
+            return ""
+
+        waiting.sort(key=_when)
+        return waiting
 
     def save(self) -> None:
         if not self.persist_path:

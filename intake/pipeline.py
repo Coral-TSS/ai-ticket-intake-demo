@@ -421,6 +421,58 @@ def validate_customer(
 # ---------------------------------------------------------------------------
 # 4.5
 # ---------------------------------------------------------------------------
+def _received_sort_key(item: DraftTicket) -> str:
+    received = getattr(item, "received_at", None)
+    if isinstance(received, datetime):
+        return received.isoformat()
+    return ""
+
+
+def _field_text(item: DraftTicket, name: str) -> str:
+    field = item.fields.get(name) if item.fields else None
+    if field is None or field.value is None:
+        return ""
+    return str(field.value)
+
+
+def _pending_draft_candidates(
+    drafts: list[DraftTicket] | None,
+    *,
+    exclude_draft_id: str | None,
+) -> list[MockExistingTicket]:
+    """Score earlier pending intakes with the same shape as an open ticket.
+
+    The draft being checked is omitted. Any status other than pending review
+    is omitted, because a submitted intake is already an open ticket.
+    Oldest first, so an equal score keeps the earlier request.
+    """
+    waiting: list[DraftTicket] = []
+    for item in drafts or []:
+        if getattr(item, "status", None) != "pending_review":
+            continue
+        if exclude_draft_id and item.draft_id == exclude_draft_id:
+            continue
+        waiting.append(item)
+    waiting.sort(key=_received_sort_key)
+    candidates: list[MockExistingTicket] = []
+    for item in waiting:
+        contact = getattr(item, "source_from", None) or getattr(item, "portal_user_email", None) or ""
+        candidates.append(
+            MockExistingTicket(
+                id=item.draft_id,
+                company_id=item.company_id or "",
+                summary=_field_text(item, "summary"),
+                description=_field_text(item, "description"),
+                category=_field_text(item, "category") or "Other",
+                priority=_field_text(item, "priority") or "Medium",
+                status="pending_review",
+                source=getattr(item, "source_channel", None) or "portal",
+                contact_email=str(contact).strip(),
+            )
+        )
+    return candidates
+
+
 def check_duplicate(
     draft: DraftTicket,
     open_tickets: list[MockExistingTicket],
@@ -429,8 +481,14 @@ def check_duplicate(
     similarity: Optional[Callable[..., float]] = None,
     same_source: Optional[Callable[..., bool]] = None,
     detect_new_info: Optional[Callable[..., bool]] = None,
+    pending_drafts: Optional[list[DraftTicket]] = None,
 ) -> dict[str, Any]:
-    """Highest same-company score. Below 0.80 clears the duplicate. 0.80 hits."""
+    """Highest same-company score against open tickets and pending drafts.
+
+    Below 0.80 clears the duplicate. 0.80 hits. An equal score prefers the
+    open ticket, because that target can be attached. A draft is not compared
+    with itself.
+    """
     provider = None
 
     def _sim(*args):
@@ -466,43 +524,94 @@ def check_duplicate(
         open_tickets=open_tickets,
         similarity=_sim,
     )
-    best_ticket = next((ticket for ticket in open_tickets if ticket.id == found["best_ticket_id"]), None)
-    best_score = float(found["best_score"] or 0.0)
+    draft_candidates = _pending_draft_candidates(
+        pending_drafts, exclude_draft_id=draft.draft_id
+    )
+    if draft_candidates:
+        draft_found = search_existing_tickets(
+            summary=summary,
+            description=description,
+            company_id=draft.company_id,
+            open_tickets=draft_candidates,
+            similarity=_sim,
+        )
+    else:
+        draft_found = {
+            "best_ticket_id": None,
+            "best_summary": None,
+            "best_score": 0.0,
+            "compared": [],
+        }
 
-    if best_score < threshold or best_ticket is None:
+    ticket_best = next((ticket for ticket in open_tickets if ticket.id == found["best_ticket_id"]), None)
+    draft_best = next(
+        (ticket for ticket in draft_candidates if ticket.id == draft_found["best_ticket_id"]),
+        None,
+    )
+    ticket_score = float(found["best_score"] or 0.0)
+    draft_score = float(draft_found["best_score"] or 0.0)
+    compared = list(found["compared"]) + [f"pending draft {line}" for line in draft_found["compared"]]
+    tool_input = {"summary": summary, "company_id": draft.company_id}
+
+    # A tie stays with the open ticket so Confirm attach still has a ticket.
+    choose_draft = (
+        draft_best is not None
+        and draft_score >= threshold
+        and draft_score > ticket_score
+    )
+    if choose_draft:
+        best = draft_best
+        best_score = draft_score
+        kind = "pending_draft"
+    elif ticket_best is not None and ticket_score >= threshold:
+        best = ticket_best
+        best_score = ticket_score
+        kind = "ticket"
+    else:
         record_step(
             step="Duplicate check",
             outcome="No duplicate",
             source="lookup",
-            confidence=best_score,
+            confidence=max(ticket_score, draft_score),
             tool="search_existing_tickets",
-            tool_input={"summary": summary, "company_id": draft.company_id},
-            data_read=found["compared"] or ["no open tickets compared"],
+            tool_input=tool_input,
+            data_read=compared or ["no open tickets compared"],
         )
         draft.duplicate = None
         return {"is_duplicate": False}
 
-    dup_type = "same_source_followup" if _same(draft, best_ticket) else "multi_source"
-    has_new_info = bool(_new(draft, best_ticket))
+    dup_type = "same_source_followup" if _same(draft, best) else "multi_source"
+    has_new_info = bool(_new(draft, best))
     action = "attach" if has_new_info else "ignore"
     suggestion = DuplicateSuggestion(
         action=action,
-        target_ticket_id=best_ticket.id,
+        target_ticket_id=best.id,
         similarity=best_score,
         dup_type=dup_type,
         has_new_info=has_new_info,
+        target_kind=kind,
+        target_summary=best.summary or "",
     )
     draft.duplicate = suggestion
     draft.requires_human = True
+    if kind == "pending_draft":
+        outcome = f"Possible duplicate of pending draft {best.id} ({dup_type}, {action})"
+        detail = (
+            f"new information: {has_new_info}; "
+            "attach is not available because the earlier request is still pending review"
+        )
+    else:
+        outcome = f"Possible duplicate {best.id} ({dup_type}, {action})"
+        detail = f"new information: {has_new_info}"
     record_step(
         step="Duplicate check",
-        outcome=f"Possible duplicate {best_ticket.id} ({dup_type}, {action})",
+        outcome=outcome,
         source="lookup",
         confidence=best_score,
         tool="search_existing_tickets",
-        tool_input={"summary": summary, "company_id": draft.company_id},
-        data_read=found["compared"],
-        detail=f"new information: {has_new_info}",
+        tool_input=tool_input,
+        data_read=compared,
+        detail=detail,
     )
     return {"is_duplicate": True, "suggestion": suggestion}
 
@@ -797,6 +906,9 @@ def apply_agent_action(
     if action == "attach":
         if draft.duplicate is None or not draft.duplicate.target_ticket_id:
             raise AgentActionError("no duplicate target")
+        # A pending draft has no PSA ticket. Attaching would invent one.
+        if getattr(draft.duplicate, "target_kind", "ticket") == "pending_draft":
+            raise AgentActionError("pending draft is not a ticket")
         if attach_to_existing is None:
             raise AgentActionError("no duplicate target")
         result = attach_to_existing(draft.duplicate.target_ticket_id, draft)
@@ -927,6 +1039,7 @@ def run_intake_pipeline(
     *,
     customer_db: Optional[list[CustomerRecord]] = None,
     open_tickets: Optional[list[MockExistingTicket]] = None,
+    pending_drafts: Optional[list[DraftTicket]] = None,
     rules: Optional[GateRules] = None,
     deps: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -951,6 +1064,7 @@ def run_intake_pipeline(
             input_data,
             customer_db=customer_db,
             open_tickets=open_tickets,
+            pending_drafts=pending_drafts,
             rules=rules,
             deps=deps,
             provider=provider,
@@ -960,7 +1074,9 @@ def run_intake_pipeline(
             end_trace(token)
 
 
-def _run_intake_body(input_data, *, customer_db, open_tickets, rules, deps, provider):
+def _run_intake_body(
+    input_data, *, customer_db, open_tickets, rules, deps, provider, pending_drafts=None
+):
     event = receive_and_preprocess(
         input_data,
         now_fn=_dep(deps, "now_fn", None),
@@ -1010,6 +1126,7 @@ def _run_intake_body(input_data, *, customer_db, open_tickets, rules, deps, prov
         similarity=_dep(deps, "similarity", provider.similarity),
         same_source=_dep(deps, "same_source", provider.same_source),
         detect_new_info=_dep(deps, "detect_new_info", provider.detect_new_info),
+        pending_drafts=pending_drafts,
     )
     if duplicate["is_duplicate"]:
         draft.flags.append("duplicate_candidate")

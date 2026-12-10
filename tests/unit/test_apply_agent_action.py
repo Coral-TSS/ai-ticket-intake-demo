@@ -159,6 +159,59 @@ def test_force_create_new_clears_duplicate(draft_from_fields):
     assert submitted[0].duplicate is None
 
 
+def test_attach_refuses_a_pending_draft_target(draft_from_fields):
+    """Attach writes a note on a PSA ticket. A pending draft has no ticket."""
+    draft = draft_from_fields(
+        duplicate=DuplicateSuggestion(
+            action="attach",
+            target_ticket_id="dft_earlier",
+            similarity=1.0,
+            dup_type="multi_source",
+            has_new_info=True,
+            target_kind="pending_draft",
+            target_summary="Finance shared drive will not open",
+        ),
+        flags=["duplicate_candidate"],
+    )
+    calls = []
+    with pytest.raises(AgentActionError, match="pending draft is not a ticket"):
+        apply_agent_action(
+            draft,
+            "attach",
+            {},
+            attach_to_existing=lambda tid, d: calls.append(tid) or {"ok": True},
+        )
+    assert calls == []
+    assert draft.status != "attached"
+    assert draft.duplicate is not None
+    assert draft.duplicate.target_ticket_id == "dft_earlier"
+    assert "duplicate_candidate" in draft.flags
+
+
+def test_create_new_clears_a_pending_draft_duplicate(draft_from_fields):
+    draft = draft_from_fields(
+        duplicate=DuplicateSuggestion(
+            action="ignore",
+            target_ticket_id="dft_earlier",
+            similarity=1.0,
+            dup_type="multi_source",
+            has_new_info=False,
+            target_kind="pending_draft",
+        ),
+        flags=["duplicate_candidate"],
+    )
+    submitted = []
+    apply_agent_action(
+        draft,
+        "create_new",
+        {},
+        submit_to_mock_psa_fn=lambda d: submitted.append(d) or {"ok": True, "ticket": {"id": "PSA-3"}},
+    )
+    assert draft.duplicate is None
+    assert "duplicate_candidate" not in draft.flags
+    assert len(submitted) == 1
+
+
 def test_ignore_action_sets_rejected(draft_from_fields):
     """Ignore sets draft.status to rejected (the UI labels it Ignored)."""
     draft = draft_from_fields(
